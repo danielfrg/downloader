@@ -52,6 +52,8 @@ pub enum Error {
     NotFound,
     /// No site we know has links like this.
     Unsupported { link: str },
+    /// Only a container is given links.
+    NotContainer,
     /// A folder has to be like `my-show-2`.
     BadFolder { folder: str },
     /// The database can't be used.

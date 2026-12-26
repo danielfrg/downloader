@@ -11,6 +11,13 @@ pub struct NewLinks {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct GivenLinks {
+    links: Vec<str>,
+    /// What the container is called.
+    @std.Json(default: true) name: str,
+}
+
+@derive(std.Json, Eq, Show)
 pub struct Choice {
     /// The ids of the files to download.
     files: Vec<i64>,
@@ -25,6 +32,10 @@ pub fn store(input: NewLinks) -> Vec<bdownloader.downloads.Package>
     needs { bdownloader.services.Downloads } fails { http.Answered } {
     let ids = bdownloader.services.Downloads.add(input.links, input.folder, input.start) catch { e => fail bdownloader.handlers.answered(e) }
     index()?.filter({ p => ids.contains(p.id) })
+}
+
+pub fn give(id: i64, input: GivenLinks) needs { bdownloader.services.Downloads } fails { http.Answered } {
+    bdownloader.services.Downloads.give(id, input.links, input.name) catch { e => fail bdownloader.handlers.answered(e) }
 }
 
 pub fn choose(id: i64, input: Choice) needs { bdownloader.services.Downloads } fails { http.Answered } {

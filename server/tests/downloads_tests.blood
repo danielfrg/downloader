@@ -298,3 +298,22 @@ test "a list from before containers still works" {
         assert show()?.files.len() == 2
     }
 }
+
+test "the service sorts out which links can be used" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory,
+        FakeSites(2), bdownloader.services.Downloads.Live(DIR),
+    } {
+        bdownloader.downloads.start()?
+        // Not even with `start` is anything downloaded before someone chose.
+        let id = bdownloader.services.Downloads.add([BOX], "", true)?[0]
+        assert show()?.state == "opening"
+        bdownloader.services.Downloads.give(id, [SHOW, "https://example.com/x", BOX], "Box")?
+        work()?
+        assert (show()?.state, show()?.skipped, statuses()?) == ("choosing", 2, "offered offered")
+
+        assert (try bdownloader.services.Downloads.give(99, [SHOW], "")) is .Err(.NotFound)
+        let other = bdownloader.services.Downloads.add([SHOW], "", false)?[0]
+        assert (try bdownloader.services.Downloads.give(other, [SHOW], "")) is .Err(.NotContainer)
+    }
+}

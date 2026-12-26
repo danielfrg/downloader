@@ -31,6 +31,10 @@ layer TestDownloads: bdownloader.services.Downloads {
         for link in links { if !link.starts_with("https://site.example/") { fail .Unsupported { link: link.clone() } } }
         [7]
     }
+    fn give(package: i64, links: [str], _name: str) fails { bdownloader.downloads.Error } {
+        if package != 7 { fail .NotFound }
+        if links.is_empty() { fail .NotContainer }
+    }
     fn check(package: i64) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
     fn remove(package: i64) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
     fn retry(file: i64) fails { bdownloader.downloads.Error } { if file != 3 { fail .NotFound } }
@@ -132,6 +136,10 @@ test "links are added, checked and removed" {
         assert http.call(.Post, "/api/downloads", JSON, r#"{"links":["https://site.example/show"],"folder":"my show"}"#).status == 422
         assert http.call(.Post, "/api/downloads/7/choose", JSON, r#"{"files":[3]}"#).status < 300
         assert http.call(.Post, "/api/downloads/8/choose", JSON, r#"{"files":[3]}"#).status == 404
+        assert http.call(.Post, "/api/downloads/7/links", JSON, r#"{"links":["https://site.example/show"],"name":"Box"}"#).status < 300
+        assert http.call(.Post, "/api/downloads/7/links", JSON, r#"{"links":["https://site.example/show"]}"#).status < 300
+        assert http.call(.Post, "/api/downloads/8/links", JSON, r#"{"links":["https://site.example/show"]}"#).status == 404
+        assert http.call(.Post, "/api/downloads/7/links", JSON, r#"{"links":[]}"#).status == 422
         assert http.call(.Post, "/api/downloads/7/check").status < 300
         assert http.call(.Post, "/api/downloads/8/check").status == 404
         assert http.call(.Delete, "/api/downloads/7").status < 300
@@ -149,6 +157,9 @@ test "an agent can do the same" {
         assert use_tool("add_links", "{}").contains(r#""isError":true"#)
         assert use_tool("choose_files", r#"{"id":7,"files":[3]}"#).contains(PACKAGE)
         assert use_tool("choose_files", r#"{"id":7}"#).contains(r#""isError":true"#)
+        assert use_tool("give_links", r#"{"id":7,"links":["https://site.example/show"]}"#).contains(PACKAGE)
+        assert use_tool("give_links", r#"{"id":7,"links":[]}"#).contains("only containers are given links")
+        assert use_tool("give_links", r#"{"id":7}"#).contains(r#""isError":true"#)
         assert use_tool("check_package", r#"{"id":7}"#).contains(PACKAGE)
         assert use_tool("remove_package", r#"{"id":8}"#).contains("it isn't on the list")
         assert use_tool("retry_file", r#"{"id":3}"#).contains(PACKAGE)
@@ -160,6 +171,7 @@ test "a page of another site can't change anything" {
     provide { TestApp } {
         let foreign = "${JSON}Host: localhost\r\nOrigin: http://example.com\r\n"
         assert http.call(.Post, "/api/downloads", foreign, r#"{"links":[]}"#).status == 403
+        assert http.call(.Post, "/api/downloads/7/links", foreign, r#"{"links":["https://site.example/show"]}"#).status == 403
         assert http.call(.Delete, "/api/downloads/7", foreign).status == 403
         assert http.call(.Delete, "/api/downloads/7", "Host: localhost\r\nOrigin: http://localhost\r\n").status < 300
     }

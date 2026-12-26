@@ -6,8 +6,11 @@ pub service Downloads {
     fn list() -> Vec<bdownloader.downloads.Package> fails { bdownloader.downloads.Error }
     /// Adds links, or looks again at the ones that are there, and returns their ids. Nothing is downloaded
     /// until `choose`, or with `start` everything that is new is. All of the links are added, or none.
-    /// Their files go in `folder`, or without one in a folder called like the site's.
+    /// Their files go in `folder`, or without one in a folder called like the site's. Containers wait until they
+    /// are given their links, and then someone always has to choose.
     fn add(links: [str], folder: str, start: bool) -> Vec<i64> fails { bdownloader.downloads.Error }
+    /// Gives a container called `name` the links on its page. The ones that no site has are skipped.
+    fn give(package: i64, links: [str], name: str) fails { bdownloader.downloads.Error }
     /// Downloads these files of a package, and not the others.
     fn choose(package: i64, files: [i64]) fails { bdownloader.downloads.Error }
     /// Looks whether a package has new files, to choose from.
@@ -37,8 +40,25 @@ pub layer Downloads.Live(dir: str): Downloads needs { sql.Db, Sites, Progress, s
         let clean: Vec<str> = []
         for link in links { clean.push(Sites.clean(link) ?? fail .Unsupported { link: link.clone() }) }
         let ids: Vec<i64> = []
-        for link in clean { ids.push(bdownloader.downloads.add(link, folder, start) catch { e => fail storage(e) }) }
+        for link in clean {
+            let id = if Sites.is_container(link) {
+                bdownloader.downloads.add_container(link, folder) catch { e => fail storage(e) }
+            } else {
+                bdownloader.downloads.add(link, folder, start) catch { e => fail storage(e) }
+            }
+            ids.push(id)
+        }
         ids
+    }
+    fn give(package: i64, links: [str], name: str) fails { bdownloader.downloads.Error } {
+        let good: Vec<str> = []
+        for link in links {
+            if Sites.clean(link) is .Some(clean) && !Sites.is_container(clean) { good.push(clean.clone()) }
+        }
+        let skipped = links.len().to_i64() - good.len().to_i64()
+        if bdownloader.downloads.give(package, good, skipped, name) catch { e => fail storage(e) } { return }
+        if bdownloader.downloads.is_there(package) catch { e => fail storage(e) } { fail .NotContainer }
+        fail .NotFound
     }
     fn choose(package: i64, files: [i64]) fails { bdownloader.downloads.Error } {
         let is_there = bdownloader.downloads.choose(package, files) catch { e => fail storage(e) }

@@ -31,6 +31,9 @@ pub layer ApiHandlers: bdownloader.routes.Api needs { bdownloader.services.Statu
     fn add(input: bdownloader.handlers.api.downloads.NewLinks) -> Vec<bdownloader.downloads.Package> fails { http.Answered } {
         bdownloader.handlers.api.downloads.store(input)?
     }
+    fn give(id: i64, input: bdownloader.handlers.api.downloads.GivenLinks) -> () fails { http.Answered } {
+        bdownloader.handlers.api.downloads.give(id, input)?
+    }
     fn choose(id: i64, input: bdownloader.handlers.api.downloads.Choice) -> () fails { http.Answered } {
         bdownloader.handlers.api.downloads.choose(id, input)?
     }

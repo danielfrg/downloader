@@ -22,6 +22,9 @@ struct ById { id: i64 }
 @derive(std.Json)
 struct Chosen { id: i64, files: Vec<i64> }
 
+@derive(std.Json)
+struct Given { id: i64, links: Vec<str>, @std.Json(default: true) name: str }
+
 const NOTHING: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 const BY_ID: str = r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}"#
 
@@ -43,8 +46,13 @@ pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status, b
             },
             bdownloader.mcp.Tool {
                 name: "add_links",
-                description: "Add links to Mega files or folders. Listing them takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
+                description: "Add links to Mega files or folders, or to Filecrypt containers. The state of a container is `opening` until a person opens its link in a browser, or give_links gives it the links there. Listing links takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing, except in containers. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
                 input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"folder":{"type":"string","pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
+            },
+            bdownloader.mcp.Tool {
+                name: "give_links",
+                description: "Give a container (a package that is `opening`) the links on its page, which a person has to open in a browser. Links to unsupported sites are skipped. Then its state is `listing`, and choose_files is next.",
+                input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"links":{"type":"array","items":{"type":"string"}},"name":{"type":"string","description":"What the container is called"}},"required":["id","links"],"additionalProperties":false}"#,
             },
             bdownloader.mcp.Tool {
                 name: "choose_files",
@@ -65,6 +73,10 @@ pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status, b
                     let input = std.json.decode<bdownloader.handlers.api.downloads.NewLinks>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "links must be a list of links" }
                     bdownloader.services.Downloads.add(input.links, input.folder, input.start)?; ()
                 }
+                "give_links" => {
+                    let input = std.json.decode<Given>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "id must be a number and links a list of links" }
+                    bdownloader.services.Downloads.give(input.id, input.links, input.name)?
+                }
                 "choose_files" => {
                     let input = std.json.decode<Chosen>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "id must be a number and files a list of numbers" }
                     bdownloader.services.Downloads.choose(input.id, input.files)?
@@ -78,6 +90,7 @@ pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status, b
         } catch {
             bdownloader.downloads.Error.NotFound => fail failed(.NotFound),
             bdownloader.downloads.Error.Unsupported { link } => fail failed(.Unsupported { link: link.clone() }),
+            bdownloader.downloads.Error.NotContainer => fail failed(.NotContainer),
             bdownloader.downloads.Error.BadFolder { folder } => fail failed(.BadFolder { folder: folder.clone() }),
             bdownloader.downloads.Error.Storage { message } => fail failed(.Storage { message: message.clone() }),
             _ => ?,

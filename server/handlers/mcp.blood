@@ -43,8 +43,8 @@ pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status, b
             },
             bdownloader.mcp.Tool {
                 name: "add_links",
-                description: "Add links to Mega files or folders. Listing them takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing.",
-                input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
+                description: "Add links to Mega files or folders. Listing them takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
+                input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"folder":{"type":"string","pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
             },
             bdownloader.mcp.Tool {
                 name: "choose_files",
@@ -63,7 +63,7 @@ pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status, b
                 "list_downloads" => {}
                 "add_links" => {
                     let input = std.json.decode<bdownloader.handlers.api.downloads.NewLinks>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "links must be a list of links" }
-                    bdownloader.services.Downloads.add(input.links, input.start)?; ()
+                    bdownloader.services.Downloads.add(input.links, input.folder, input.start)?; ()
                 }
                 "choose_files" => {
                     let input = std.json.decode<Chosen>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "id must be a number and files a list of numbers" }
@@ -78,6 +78,7 @@ pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status, b
         } catch {
             bdownloader.downloads.Error.NotFound => fail failed(.NotFound),
             bdownloader.downloads.Error.Unsupported { link } => fail failed(.Unsupported { link: link.clone() }),
+            bdownloader.downloads.Error.BadFolder { folder } => fail failed(.BadFolder { folder: folder.clone() }),
             bdownloader.downloads.Error.Storage { message } => fail failed(.Storage { message: message.clone() }),
             _ => ?,
         }

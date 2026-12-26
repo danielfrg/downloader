@@ -3,6 +3,30 @@ namespace bdownloader.downloads
 /// Most file systems allow 255 bytes. This leaves some for a number.
 const MAX_NAME: u64 = 240
 
+/// Longest name someone can give a folder.
+const MAX_FOLDER: u64 = 100
+
+/// Whether someone can call a folder this: lowercase letters and digits, with single `-` between them.
+pub fn is_folder(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_FOLDER || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    for c in name.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+/// Where a file goes: `chosen` is in the place of the site's first folder, and the ones in it stay.
+fn place(chosen: str, folder: str) -> str {
+    if chosen.is_empty() { return folder.clone() }
+    let place = chosen.clone()
+    let is_first = true
+    for step in folder.split("/") {
+        if !is_first { place = "$place/$step" }
+        is_first = false
+    }
+    place
+}
+
 /// Where a file is until it is complete.
 pub fn part_path(dir: str, file: i64) -> str { "$dir/.incomplete/$file.part" }
 

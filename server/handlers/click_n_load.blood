@@ -1,0 +1,26 @@
+namespace bdownloader.handlers.click_n_load
+
+/// What the script in `web/public/` has where the address of this app goes.
+const PLACEHOLDER: str = "https://bdownloader.example.com"
+
+/// The script for the browser, which has to know where this app is.
+pub fn show(req: http.Request) -> http.Response needs { bdownloader.services.WebFiles, std.sys.Fs } fails { std.NotFound } {
+    let host = req.header("Host") ?? fail std.NotFound {}
+    // It ends up in the script.
+    if !is_host(host) { fail std.NotFound {} }
+    let scheme = if req.header("X-Forwarded-Proto") is .Some(proto) && proto == "https" { "https" } else { "http" }
+    let script = std.sys.Fs.read_text("${bdownloader.services.WebFiles.dir()}/clicknload.user.js") ?? fail std.NotFound {}
+    http.Response.text(200, script.replace(PLACEHOLDER, "$scheme://$host"))
+        .with_content_type("text/javascript; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+}
+
+/// Whether this is only a name or an address, and maybe a port.
+fn is_host(host: str) -> bool {
+    for c in host.chars() {
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '.' || c == ':' || c == '[' || c == ']'
+        if !good { return false }
+    }
+    !host.is_empty()
+}

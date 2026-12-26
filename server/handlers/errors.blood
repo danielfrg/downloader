@@ -5,7 +5,7 @@ namespace bdownloader.handlers
 pub fn answered(error: bdownloader.downloads.Error) -> http.Answered {
     let status = match error {
         .NotFound => 404u16,
-        .Unsupported { .. } => 422,
+        .Unsupported { .. } | .BadFolder { .. } => 422,
         .Storage { .. } => 500,
     }
     let details = http.ProblemDetails.from_status(status)
@@ -17,6 +17,7 @@ pub fn message(error: bdownloader.downloads.Error) -> str {
     match error {
         .NotFound => "it isn't on the list",
         .Unsupported { link } => "no site has links like this: $link",
+        .BadFolder { folder } => "a name can only have lowercase letters and numbers, with - between them: $folder",
         .Storage { message } => "the database can't be used: $message",
     }
 }

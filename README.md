@@ -7,6 +7,9 @@ downloaded until you choose some. Adding a folder again, or "Check for new", has
 weren't downloaded before, even when those were moved away. See [PLAN.md](PLAN.md) for what
 comes next.
 
+Links can be given a name, like `my-show`: their files go in a folder called that, in the place of Mega's own
+folder. Names have only lowercase letters, numbers and single dashes, and several links can have the same one.
+
 ## Run it
 
 Install Blood, Node, pnpm, just and watchexec, and:
@@ -29,6 +32,22 @@ curl http://localhost:8090/api/downloads --json '{"links": ["https://mega.nz/fol
 
 That only lists the files. `POST /api/downloads/ID/choose` with `{"files": [1, 2]}` downloads those, and
 `"start": true` next to `links` downloads everything new without asking.
+
+In both, `"folder": "my-show"` is the name.
+
+## Click'n'Load
+
+Some pages have a button that gives their links to a download manager on the same computer. To have it send them
+to bdownloader, also when that runs somewhere else:
+
+1. Install a userscript extension in the browser, like Tampermonkey or Violentmonkey.
+2. Open `/clicknload.user.js` at the address of bdownloader, and install it.
+
+The button then opens bdownloader with the links and the name filled in, and nothing is downloaded until you
+choose the files. The script runs on every page, but only acts on those buttons. bdownloader has to be opened
+with HTTPS or on `localhost` for buttons that send their links encrypted, which are most of them.
+
+bdownloader doesn't open such pages itself: captchas and other checks are for you, in the browser.
 
 ## Settings
 

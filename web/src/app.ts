@@ -4,6 +4,7 @@ import "./design-system/custom/status-badge/status-badge.css";
 import "./design-system/custom/table/table.css";
 import "./design-system/custom/theme-toggle/theme-toggle.css";
 import "./app.css";
+import "./lib/clicknload";
 import { createInertiaApp, type ResolvedComponent } from "@inertiajs/svelte";
 
 const pages = import.meta.glob<ResolvedComponent>("./pages/**/*.svelte", { eager: true });

@@ -9,7 +9,8 @@
 5. [ ] The queue. Done: two at once, going on after a restart, retries, waiting for Mega's limit. Missing:
    pausing, changing how many at once, an order, a speed limit.
 6. [x] Choosing files before anything is downloaded, and a UI in the spirit of qBittorrent.
-7. [ ] More sites, and plain HTTP links.
+7. [x] Giving links a name, which is their folder, and Click'n'Load.
+8. [ ] More sites, and plain HTTP links.
 
 ## Only downloading what is new
 

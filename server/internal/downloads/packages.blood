@@ -5,14 +5,14 @@ const MAX_ATTEMPTS: i64 = 5
 const FIRST_WAIT_MS: i64 = 15_000
 
 @derive(sql.Row)
-struct PackageRow { id: i64, link: str, name: str, state: str, error: str }
+struct PackageRow { id: i64, link: str, name: str, folder: str, state: str, error: str }
 
 @derive(sql.Row)
 struct FileRow { id: i64, package_id: i64, name: str, folder: str, size: u64, status: str, known: bool, error: str, retry_at: i64 }
 
 /// Everything on the list, newest first.
 pub fn list() -> Vec<Package> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id, link, name, state, error FROM packages ORDER BY id DESC".query_as<PackageRow>()?
+    let rows = sql"SELECT id, link, name, folder, state, error FROM packages ORDER BY id DESC".query_as<PackageRow>()?
     let files = sql"""
         SELECT id, package_id, name, folder, size, status, ${known()} AS known, error, retry_at FROM files
         ORDER BY package_id DESC, folder, name, id
@@ -27,7 +27,7 @@ pub fn list() -> Vec<Package> needs { sql.Db } fails { sql.Error } {
             at += 1
         }
         packages.push(Package {
-            id: row.id, link: row.link.clone(), name: row.name.clone(), state: row.state.clone(),
+            id: row.id, link: row.link.clone(), name: row.name.clone(), folder: row.folder.clone(), state: row.state.clone(),
             error: row.error.clone(), files: own,
         })
     }
@@ -55,13 +55,15 @@ fn known() -> sql.Query {
 }
 
 /// Puts a link on the list, or looks again at one that is there, and returns its id. Then someone has to
-/// choose the files, or with `start` all that weren't downloaded before are.
-pub fn add(link: str, start: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+/// choose the files, or with `start` all that weren't downloaded before are. The files go in `folder`, or
+/// where they went before when it is empty.
+pub fn add(link: str, folder: str, start: bool) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"""
-        INSERT INTO packages (link, name, state, error, start, ask, attempts, retry_at)
-        VALUES ($link, '', 'listing', '', $start, 1, 0, 0)
+        INSERT INTO packages (link, name, folder, state, error, start, ask, attempts, retry_at)
+        VALUES ($link, '', $folder, 'listing', '', $start, 1, 0, 0)
         ON CONFLICT (link) DO UPDATE
-        SET state = 'listing', error = '', start = excluded.start, ask = 1, attempts = 0, retry_at = 0
+        SET state = 'listing', error = '', start = excluded.start, ask = 1, attempts = 0, retry_at = 0,
+            folder = CASE WHEN excluded.folder = '' THEN packages.folder ELSE excluded.folder END
         RETURNING id
     """.returning_one<Id>()?.id
 }
@@ -111,6 +113,9 @@ pub fn remove(package: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
 @derive(sql.Row, Copy)
 struct Id { id: i64 }
 
+@derive(sql.Row)
+struct FolderRow { folder: str }
+
 /// A link to look at.
 @derive(sql.Row, Eq, Show)
 pub struct Unlisted { id: i64, link: str, start: bool, ask: bool, attempts: i64 }
@@ -127,11 +132,13 @@ pub fn next_unlisted() -> Option<Unlisted> needs { sql.Db, std.sys.Clock } fails
 pub fn listed(package: Unlisted, site: str, listing: bdownloader.sites.Listing) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx =>
         // It was removed while the site was asked.
-        if tx.scalar<i64>(sql"SELECT count(*) FROM packages WHERE id = ${package.id}")? == 0 { return }
+        let own = tx.query_as<FolderRow>(sql"SELECT folder FROM packages WHERE id = ${package.id}")?
+        if own.is_empty() { return }
         for file in listing.files {
+            let folder = place(own[0].folder, file.folder)
             tx.exec(sql"""
                 INSERT INTO files (package_id, site, remote_id, name, folder, size, source, status, error, attempts, retry_at)
-                VALUES (${package.id}, $site, ${file.id}, ${file.name}, ${file.folder}, ${file.size}, ${file.source}, 'offered', '', 0, 0)
+                VALUES (${package.id}, $site, ${file.id}, ${file.name}, $folder, ${file.size}, ${file.source}, 'offered', '', 0, 0)
                 ON CONFLICT (package_id, site, remote_id) DO UPDATE
                 SET name = excluded.name, folder = excluded.folder, size = excluded.size, source = excluded.source
             """)?

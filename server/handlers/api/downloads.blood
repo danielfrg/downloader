@@ -3,6 +3,9 @@ namespace bdownloader.handlers.api.downloads
 @derive(std.Json, Eq, Show)
 pub struct NewLinks {
     links: Vec<str>,
+    /// Where the files go in the downloads folder, like `my-show`. Without it they go in a folder called
+    /// like the site's, or where they went before.
+    @std.Json(default: true) folder: str,
     /// Downloads everything that is new, without asking which files.
     @std.Json(default: true) start: bool,
 }
@@ -20,7 +23,7 @@ pub fn index() -> Vec<bdownloader.downloads.Package> needs { bdownloader.service
 /// Returns only what was added.
 pub fn store(input: NewLinks) -> Vec<bdownloader.downloads.Package>
     needs { bdownloader.services.Downloads } fails { http.Answered } {
-    let ids = bdownloader.services.Downloads.add(input.links, input.start) catch { e => fail bdownloader.handlers.answered(e) }
+    let ids = bdownloader.services.Downloads.add(input.links, input.folder, input.start) catch { e => fail bdownloader.handlers.answered(e) }
     index()?.filter({ p => ids.contains(p.id) })
 }
 

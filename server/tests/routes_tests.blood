@@ -22,11 +22,12 @@ layer TestDownloads: bdownloader.services.Downloads {
             id: 3, name: "a.mkv", folder: "Show", size: 10, status: "downloading", known: false, error: "", retry_at: 0, done: 4, speed: 2,
         }
         [bdownloader.downloads.Package {
-            id: 7, link: "https://site.example/show", name: "Show", state: "ready", error: "", files: [file],
+            id: 7, link: "https://site.example/show", name: "Show", folder: "", state: "ready", error: "", files: [file],
         }]
     }
     fn choose(package: i64, _files: [i64]) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
-    fn add(links: [str], _start: bool) -> Vec<i64> fails { bdownloader.downloads.Error } {
+    fn add(links: [str], folder: str, _start: bool) -> Vec<i64> fails { bdownloader.downloads.Error } {
+        if folder.contains(" ") { fail .BadFolder { folder: folder.clone() } }
         for link in links { if !link.starts_with("https://site.example/") { fail .Unsupported { link: link.clone() } } }
         [7]
     }
@@ -49,7 +50,7 @@ bundle TestApp = {
     std.sys.MemFs,
 }
 
-const PACKAGE: str = r#"{"id":7,"link":"https://site.example/show","name":"Show","state":"ready","error":"","files":[{"id":3,"name":"a.mkv","folder":"Show","size":10,"status":"downloading","known":false,"error":"","retryAt":0,"done":4,"speed":2}]}"#
+const PACKAGE: str = r#"{"id":7,"link":"https://site.example/show","name":"Show","folder":"","state":"ready","error":"","files":[{"id":3,"name":"a.mkv","folder":"Show","size":10,"status":"downloading","known":false,"error":"","retryAt":0,"done":4,"speed":2}]}"#
 const JSON: str = "Content-Type: application/json\r\n"
 const CALL: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#
 
@@ -127,6 +128,8 @@ test "links are added, checked and removed" {
         assert wrong.status == 422
         let .Text(why) = wrong.body else { assert false; return }
         assert why.contains("no site has links like this: https://example.com/")
+        assert http.call(.Post, "/api/downloads", JSON, r#"{"links":["https://site.example/show"],"folder":"my-show"}"#).status == 200
+        assert http.call(.Post, "/api/downloads", JSON, r#"{"links":["https://site.example/show"],"folder":"my show"}"#).status == 422
         assert http.call(.Post, "/api/downloads/7/choose", JSON, r#"{"files":[3]}"#).status < 300
         assert http.call(.Post, "/api/downloads/8/choose", JSON, r#"{"files":[3]}"#).status == 404
         assert http.call(.Post, "/api/downloads/7/check").status < 300
@@ -142,6 +145,7 @@ test "an agent can do the same" {
         assert use_tool("list_downloads", "{}").contains(PACKAGE)
         assert use_tool("add_links", r#"{"links":["https://site.example/show"]}"#).contains(PACKAGE)
         assert use_tool("add_links", r#"{"links":["https://example.com/"]}"#).contains(r#""isError":true"#)
+        assert use_tool("add_links", r#"{"links":["https://site.example/show"],"folder":"my show"}"#).contains("lowercase")
         assert use_tool("add_links", "{}").contains(r#""isError":true"#)
         assert use_tool("choose_files", r#"{"id":7,"files":[3]}"#).contains(PACKAGE)
         assert use_tool("choose_files", r#"{"id":7}"#).contains(r#""isError":true"#)
@@ -158,5 +162,16 @@ test "a page of another site can't change anything" {
         assert http.call(.Post, "/api/downloads", foreign, r#"{"links":[]}"#).status == 403
         assert http.call(.Delete, "/api/downloads/7", foreign).status == 403
         assert http.call(.Delete, "/api/downloads/7", "Host: localhost\r\nOrigin: http://localhost\r\n").status < 300
+    }
+}
+
+test "the browser's script knows where the app is" {
+    provide { TestApp } {
+        std.sys.Fs.make_dir_all("/web")?
+        std.sys.write_text("/web/clicknload.user.js", r#"const APP = "https://bdownloader.example.com";"#)?
+        assert http.call(.Get, "/clicknload.user.js", "Host: localhost:8090\r\n").body == .Text(r#"const APP = "http://localhost:8090";"#)
+        let behind_proxy = http.call(.Get, "/clicknload.user.js", "Host: get.example.com\r\nX-Forwarded-Proto: https\r\n")
+        assert behind_proxy.body == .Text(r#"const APP = "https://get.example.com";"#)
+        assert http.call(.Get, "/clicknload.user.js", "Host: a\";alert(1)\r\n").status != 200
     }
 }

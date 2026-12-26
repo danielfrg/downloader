@@ -23,9 +23,9 @@ export function refresh(): Promise<void> {
   );
 }
 
-/** Adds links, and returns their packages. Nothing is downloaded until `chooseFiles`. */
-export async function addLinks(links: string[]): Promise<Package[]> {
-  return (await send("POST", "/downloads", { links })).json();
+/** Adds links, to download to `folder` or one called like the site's, and returns their packages. Nothing is downloaded until `chooseFiles`. */
+export async function addLinks(links: string[], folder: string): Promise<Package[]> {
+  return (await send("POST", "/downloads", { links, folder })).json();
 }
 
 export const chooseFiles = (id: number, files: number[]) => send("POST", `/downloads/${id}/choose`, { files });

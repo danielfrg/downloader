@@ -10,6 +10,8 @@ pub struct Package {
     link: str,
     /// Empty until the site said what is behind the link.
     name: str,
+    /// The folder someone chose for it, which is also what it is called then, or empty.
+    folder: str,
     /// `listing` until the site said what is behind the link, or `failed` when it didn't. Then `choosing`
     /// until someone said which files to download, and `ready`.
     state: str,
@@ -45,11 +47,13 @@ pub enum Error {
     NotFound,
     /// No site we know has links like this.
     Unsupported { link: str },
+    /// A folder has to be like `my-show-2`.
+    BadFolder { folder: str },
     /// The database can't be used.
     Storage { message: str },
 }
 
-const MIGRATIONS: [sql.Migration; 2] = [
+const MIGRATIONS: [sql.Migration; 3] = [
     sql.Migration { version: 1, name: "downloads", up: """
         CREATE TABLE packages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,6 +121,7 @@ const MIGRATIONS: [sql.Migration; 2] = [
         ALTER TABLE packages DROP COLUMN new_files;
         ALTER TABLE packages DROP COLUMN known_files;
     """ },
+    sql.Migration { version: 3, name: "folders", up: "ALTER TABLE packages ADD COLUMN folder TEXT NOT NULL DEFAULT ''" },
 ]
 
 /// Gets the database ready. What was being downloaded when the app stopped goes on.

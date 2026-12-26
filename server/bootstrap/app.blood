@@ -16,6 +16,7 @@ pub layer WebHandlers: bdownloader.routes.Web
     } {
     fn downloads(req: http.Request) -> http.Response { bdownloader.handlers.downloads.index(req) }
     fn asset(file: str) -> http.Response fails { std.NotFound } { bdownloader.handlers.assets.show(file)? }
+    fn click_n_load(req: http.Request) -> http.Response fails { std.NotFound } { bdownloader.handlers.click_n_load.show(req)? }
     fn health() -> str { bdownloader.handlers.health.show() }
     fn mcp(req: http.Request) -> http.Response { bdownloader.handlers.mcp.store(req) }
     fn api(mut r: http.At<bdownloader.routes.Api.Routes>) -> http.Response { bdownloader.routes.Api.handle(mut r) }

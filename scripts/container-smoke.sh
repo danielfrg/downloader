@@ -20,6 +20,7 @@ script=$(grep -o -m 1 '/assets/[^"]*\.js' <<<"$page")
 script=${script%%$'\n'*}
 curl --fail --silent --show-error --output /dev/null "$address$script"
 curl --fail --silent --show-error "$address/api/status" >/dev/null
+grep -q "$address" <<<"$(curl --fail --silent --show-error "$address/clicknload.user.js")" || { echo "the browser script has the wrong address"; exit 1; }
 echo "ok: the server"
 
 # The database is written where the image says, by a user that isn't root.

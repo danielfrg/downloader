@@ -9,6 +9,8 @@ export type Package = {
   link: string;
   /** Empty until the site said what is behind the link. */
   name: string;
+  /** The folder someone chose, which is also what it is called then, or empty. */
+  folder: string;
   state: "listing" | "choosing" | "ready" | "failed";
   error: string;
   files: File[];

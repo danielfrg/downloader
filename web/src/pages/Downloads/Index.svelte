@@ -3,6 +3,7 @@
   import Plus from "@lucide/svelte/icons/plus";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import Trash from "@lucide/svelte/icons/trash-2";
+  import { onMount } from "svelte";
   import { Button } from "@ui-sdk/svelte/button";
   import { Input } from "@ui-sdk/svelte/input";
   import FilePanel from "../../components/FilePanel.svelte";
@@ -11,6 +12,7 @@
   import PackageTable from "../../components/PackageTable.svelte";
   import { ThemeToggle } from "../../design-system/custom/theme-toggle";
   import { checkPackage, refresh, removePackage } from "../../lib/api";
+  import { handedOver, type HandedOver } from "../../lib/clicknload";
   import { bytes } from "../../lib/format";
   import { STATUSES, toRow, type Status } from "../../lib/status";
   import type { AppStatus, Package } from "../../lib/types";
@@ -23,6 +25,8 @@
   let selectedId = $state<number | null>(null);
   let isDialogOpen = $state(false);
   let toChoose = $state<number[]>([]);
+  /** What a Click'n'Load button sent, to begin the dialog with. */
+  let handed = $state<HandedOver | null>(null);
   let actionError = $state("");
   let notice = $state("");
   /** The package someone looks for new files in. */
@@ -45,6 +49,7 @@
 
   function add() {
     toChoose = [];
+    handed = null;
     isDialogOpen = true;
   }
 
@@ -52,6 +57,13 @@
     toChoose = [id];
     isDialogOpen = true;
   }
+
+  onMount(async () => {
+    const sent = handedOver();
+    if (!sent) return;
+    await attempt(sent.then((links) => (handed = links)));
+    if (handed) isDialogOpen = true;
+  });
 
   async function attempt(action: Promise<unknown>) {
     actionError = "";
@@ -74,7 +86,7 @@
     if (checking === null || pkg?.state === "listing") return;
     checking = null;
     if (pkg?.state === "choosing") choose(pkg.id);
-    else if (pkg?.state === "ready") notice = `Nothing new in ${pkg.name}.`;
+    else if (pkg?.state === "ready") notice = `Nothing new in ${pkg.folder || pkg.name}.`;
   });
 
   // Something can also be added from elsewhere, so it looks now and then when there is nothing to do.
@@ -168,7 +180,7 @@
       <span>↓ {bytes(speed)}/s</span>
     </footer>
   </div>
-  <LinkDialog bind:open={isDialogOpen} bind:ids={toChoose} {packages} />
+  <LinkDialog bind:open={isDialogOpen} bind:ids={toChoose} {packages} {handed} />
 </Layout>
 
 <style>

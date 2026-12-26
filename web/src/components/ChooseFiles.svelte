@@ -62,7 +62,7 @@
 </script>
 
 <div data-slot="stack">
-  <DialogTitle>{pkg.name || "Looking at the link…"}</DialogTitle>
+  <DialogTitle>{pkg.folder || pkg.name || "Looking at the link…"}</DialogTitle>
   <DialogDescription>
     {#if pkg.state === "listing"}
       {pkg.error ? `${pkg.error}, trying again` : "Asking the site which files there are."}

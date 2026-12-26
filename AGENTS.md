@@ -41,6 +41,7 @@ Svelte 5, Inertia and TypeScript. In `web/src/`:
 
 - `pages/`: one component per page, named by the handlers (`Downloads/Index`)
 - `components/`: what pages share
+- `../public/clicknload.user.js`: a script for people's browsers. The server puts its own address in it
 - `lib/`: helpers, and `types.ts`, which mirrors the Blood structs the pages are given
 - `design-system/`: the Cadence theme and shared components, synced from the design system. Never edit
   it here: change it there and run `pnpm sync`.

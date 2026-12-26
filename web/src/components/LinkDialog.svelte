@@ -1,12 +1,18 @@
 <script lang="ts">
   import X from "@lucide/svelte/icons/x";
   import { Dialog, DialogBackdrop, DialogClose, DialogContent } from "@ui-sdk/svelte/dialog";
+  import type { HandedOver } from "../lib/clicknload";
   import type { Package } from "../lib/types";
   import AddLinks from "./AddLinks.svelte";
   import ChooseFiles from "./ChooseFiles.svelte";
 
   /** `ids` are the packages to choose files of, one after the other. Without any it asks for links. */
-  let { open = $bindable(), ids = $bindable(), packages }: { open: boolean; ids: number[]; packages: Package[] } = $props();
+  let {
+    open = $bindable(),
+    ids = $bindable(),
+    packages,
+    handed,
+  }: { open: boolean; ids: number[]; packages: Package[]; handed: HandedOver | null } = $props();
 
   let added = $state<Package[]>([]);
 
@@ -26,6 +32,7 @@
       {#key pkg.id}<ChooseFiles {pkg} onclose={next} />{/key}
     {:else}
       <AddLinks
+        {handed}
         onadded={(packages) => {
           added = packages;
           ids = packages.map((p) => p.id);
@@ -39,5 +46,10 @@
 <style>
   :global(.link-dialog[data-slot="dialog-content"]) {
     width: min(44rem, calc(100% - 2rem));
+  }
+
+  :global(.link-dialog :is([data-slot="textarea"], [data-slot="input"])) {
+    width: 100%;
+    max-width: none;
   }
 </style>

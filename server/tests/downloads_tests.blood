@@ -36,7 +36,7 @@ fn statuses() -> str needs { sql.Db } fails { sql.Error } { std.text.join([f.sta
 test "nothing is downloaded until the files are chosen" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(3) } {
         bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add(SHOW, false)?
+        let id = bdownloader.downloads.add(SHOW, "", false)?
         // Not before it is known what there is.
         assert !bdownloader.downloads.choose(id, [])?
         work()?
@@ -62,7 +62,7 @@ test "a folder that has a new file offers only that one" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory } {
         bdownloader.downloads.start()?
         provide { FakeSites(4) } {
-            let id = bdownloader.downloads.add(SHOW, true)?
+            let id = bdownloader.downloads.add(SHOW, "", true)?
             work()?
             assert statuses()? == "finished finished finished finished"
             // They all have the same name.
@@ -88,7 +88,7 @@ test "a folder that has a new file offers only that one" {
             // They are known, also when the package was taken off the list.
             bdownloader.downloads.remove(id)?
             assert bdownloader.downloads.list()?.is_empty()
-            bdownloader.downloads.add(SHOW, true)?
+            bdownloader.downloads.add(SHOW, "", true)?
             work()?
             assert statuses()? == "skipped skipped skipped skipped skipped"
             assert show()?.files.all({ f => f.known })
@@ -105,8 +105,8 @@ test "a folder that has a new file offers only that one" {
 test "what fails is tried again, but not what is gone" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(10) } {
         bdownloader.downloads.start()?
-        bdownloader.downloads.add("https://site.example/gone", false)?
-        bdownloader.downloads.add("https://site.example/busy", false)?
+        bdownloader.downloads.add("https://site.example/gone", "", false)?
+        bdownloader.downloads.add("https://site.example/busy", "", false)?
         work()?
         let all = bdownloader.downloads.list()?
         assert (all[1].state.clone(), all[1].error.clone()) == ("failed", "gone")
@@ -117,12 +117,46 @@ test "what fails is tried again, but not what is gone" {
         }
         assert bdownloader.downloads.list()?[0].state == "failed"
 
-        bdownloader.downloads.add(SHOW, true)?
+        bdownloader.downloads.add(SHOW, "", true)?
         while bdownloader.workers.links.work()? {}
         while bdownloader.workers.files.work(DIR)? {}
         let files = bdownloader.downloads.list()?[0].files.clone()
         // Waiting isn't failing.
         assert (files[9].status.clone(), files[9].error.clone()) == ("queued", "limit")
         assert files[9].retry_at > 0
+    }
+}
+
+test "files go in the folder someone chose" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
+        bdownloader.downloads.start()?
+        bdownloader.downloads.add(SHOW, "my-show", true)?
+        work()?
+        assert std.sys.Fs.read_text("/downloads/my-show/Video.mkv")? == "v0"
+        assert std.sys.Fs.read_text("/downloads/my-show/Video (1).mkv")? == "v1"
+        assert !std.sys.Fs.exists("/downloads/Show")?
+        assert (show()?.folder, show()?.name, show()?.files[0].folder.clone()) == ("my-show", "Show", "my-show")
+
+        // It stays when the link is added again without one, and can be another one.
+        bdownloader.downloads.add(SHOW, "", false)?
+        work()?
+        assert show()?.folder == "my-show"
+        bdownloader.downloads.add(SHOW, "other", false)?
+        work()?
+        assert show()?.files[0].folder == "other"
+    }
+}
+
+test "a chosen folder takes the place of the site's, and what is in it stays" {
+    assert bdownloader.downloads.place("", "Show/Season 1") == "Show/Season 1"
+    assert bdownloader.downloads.place("my-show", "Show/Season 1/Extras") == "my-show/Season 1/Extras"
+    assert bdownloader.downloads.place("my-show", "Show") == "my-show"
+    assert bdownloader.downloads.place("my-show", "") == "my-show"
+}
+
+test "folders have lowercase letters, numbers and dashes" {
+    for good in ["a", "my-show", "show-2", "2026"] { assert bdownloader.downloads.is_folder(good) }
+    for bad in ["", "My-show", "my show", "my_show", "-a", "a-", "a--b", "a/b", "..", "é", "a".repeat(101)] {
+        assert !bdownloader.downloads.is_folder(bad)
     }
 }

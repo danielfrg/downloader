@@ -1,13 +1,20 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { Button } from "@ui-sdk/svelte/button";
   import { DialogDescription, DialogTitle } from "@ui-sdk/svelte/dialog";
+  import { Input } from "@ui-sdk/svelte/input";
+  import { Label } from "@ui-sdk/svelte/label";
   import { Textarea } from "@ui-sdk/svelte/textarea";
   import { addLinks } from "../lib/api";
+  import type { HandedOver } from "../lib/clicknload";
+  import { toFolder, whileTyping } from "../lib/folder";
   import type { Package } from "../lib/types";
 
-  let { onadded }: { onadded: (packages: Package[]) => void } = $props();
+  let { handed, onadded }: { handed: HandedOver | null; onadded: (packages: Package[]) => void } = $props();
 
-  let text = $state("");
+  // Only to begin with.
+  let text = $state(untrack(() => handed?.links.join("\n") ?? ""));
+  let folder = $state(untrack(() => toFolder(handed?.name ?? "")));
   let error = $state("");
 
   const links = $derived(text.split(/\s+/).filter(Boolean));
@@ -16,10 +23,14 @@
     if (links.length === 0) return;
     error = "";
     try {
-      onadded(await addLinks(links));
+      onadded(await addLinks(links, toFolder(folder)));
     } catch (e) {
       error = (e as Error).message;
     }
+  }
+
+  function onnamekeydown(event: KeyboardEvent) {
+    if (event.key === "Enter" && !event.isComposing) void add();
   }
 
   function onkeydown(event: KeyboardEvent) {
@@ -42,12 +53,35 @@
   bind:value={text}
   {onkeydown}
 />
+<div data-slot="stack">
+  <Label for="folder">Name</Label>
+  <Input
+    id="folder"
+    autocomplete="off"
+    autocapitalize="none"
+    spellcheck={false}
+    maxlength={100}
+    placeholder="my-show"
+    aria-describedby="folder-help"
+    bind:value={() => folder, (value) => (folder = whileTyping(String(value ?? "")))}
+    onkeydown={onnamekeydown}
+  />
+  <small id="folder-help">
+    Optional. The files go in a folder called this: lowercase letters, numbers and dashes. Without it, the folder is
+    called like Mega's.
+  </small>
+</div>
 {#if error}<p role="alert">{error}</p>{/if}
 <div class="actions">
   <Button data-variant="solid" disabled={links.length === 0} onclick={add}>Show files</Button>
 </div>
 
 <style>
+  small {
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+
   p {
     color: var(--danger);
     overflow-wrap: anywhere;

@@ -6,7 +6,8 @@ pub service Downloads {
     fn list() -> Vec<bdownloader.downloads.Package> fails { bdownloader.downloads.Error }
     /// Adds links, or looks again at the ones that are there, and returns their ids. Nothing is downloaded
     /// until `choose`, or with `start` everything that is new is. All of the links are added, or none.
-    fn add(links: [str], start: bool) -> Vec<i64> fails { bdownloader.downloads.Error }
+    /// Their files go in `folder`, or without one in a folder called like the site's.
+    fn add(links: [str], folder: str, start: bool) -> Vec<i64> fails { bdownloader.downloads.Error }
     /// Downloads these files of a package, and not the others.
     fn choose(package: i64, files: [i64]) fails { bdownloader.downloads.Error }
     /// Looks whether a package has new files, to choose from.
@@ -31,11 +32,12 @@ pub layer Downloads.Live(dir: str): Downloads needs { sql.Db, Sites, Progress, s
         }
         packages
     }
-    fn add(links: [str], start: bool) -> Vec<i64> fails { bdownloader.downloads.Error } {
+    fn add(links: [str], folder: str, start: bool) -> Vec<i64> fails { bdownloader.downloads.Error } {
+        if !folder.is_empty() && !bdownloader.downloads.is_folder(folder) { fail .BadFolder { folder: folder.clone() } }
         let clean: Vec<str> = []
         for link in links { clean.push(Sites.clean(link) ?? fail .Unsupported { link: link.clone() }) }
         let ids: Vec<i64> = []
-        for link in clean { ids.push(bdownloader.downloads.add(link, start) catch { e => fail storage(e) }) }
+        for link in clean { ids.push(bdownloader.downloads.add(link, folder, start) catch { e => fail storage(e) }) }
         ids
     }
     fn choose(package: i64, files: [i64]) fails { bdownloader.downloads.Error } {

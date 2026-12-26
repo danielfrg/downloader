@@ -43,7 +43,7 @@ export function toRow(pkg: Package): Row {
   return {
     pkg,
     // Without the key, which is after the #.
-    name: pkg.name || pkg.link.replace(/#.*/, ""),
+    name: pkg.folder || pkg.name || pkg.link.replace(/#.*/, ""),
     status: statusOf(pkg, files),
     chosen: files.length,
     finished: files.filter((f) => f.status === "finished").length,

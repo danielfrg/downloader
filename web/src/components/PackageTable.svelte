@@ -43,9 +43,9 @@
             {#if row.chosen > 0}<ProgressBar done={row.done} size={row.size} label={row.name} />{/if}
           </TableCell>
           <TableCell>
-            {#if row.status === "choosing"}
+            {#if row.status === "choosing" || row.status === "opening"}
               <button data-slot="choose" type="button" onclick={() => onopen(row.pkg.id)}>
-                <StatusBadge tone="warning">Choose files</StatusBadge>
+                <StatusBadge tone={describe(row.status).tone}>{describe(row.status).label}</StatusBadge>
               </button>
             {:else}
               <StatusBadge tone={describe(row.status).tone}>{describe(row.status).label}</StatusBadge>
@@ -95,7 +95,7 @@
   }
 
   .packages :global(.status) {
-    width: 130px;
+    width: 156px;
   }
 
   .packages :global(.files) {
@@ -133,7 +133,7 @@
     }
 
     .packages :global(.status) {
-      width: 116px;
+      width: 152px;
     }
   }
 </style>

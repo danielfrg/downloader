@@ -3,6 +3,7 @@
   import { DialogDescription, DialogTitle } from "@ui-sdk/svelte/dialog";
   import { checkPackage, chooseFiles, removePackage } from "../lib/api";
   import { bytes, count } from "../lib/format";
+  import { leftOut } from "../lib/status";
   import type { File, Package } from "../lib/types";
   import Tick from "./Tick.svelte";
 
@@ -69,7 +70,7 @@
     {:else if pkg.state === "failed"}
       <span class="error">{pkg.error}</span>
     {:else}
-      {count(pkg.files.length, "file")}{known > 0 ? `, ${known} downloaded already` : ""}
+      {count(pkg.files.length, "file")}{known > 0 ? `, ${known} downloaded already` : ""}{leftOut(pkg)}
     {/if}
   </DialogDescription>
 </div>

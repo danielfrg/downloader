@@ -5,6 +5,7 @@
   import type { Package } from "../lib/types";
   import AddLinks from "./AddLinks.svelte";
   import ChooseFiles from "./ChooseFiles.svelte";
+  import OpenContainer from "./OpenContainer.svelte";
 
   /** `ids` are the packages to choose files of, one after the other. Without any it asks for links. */
   let {
@@ -28,7 +29,9 @@
 <Dialog bind:open>
   <DialogBackdrop />
   <DialogContent class="link-dialog">
-    {#if pkg}
+    {#if pkg?.state === "opening"}
+      {#key pkg.id}<OpenContainer {pkg} />{/key}
+    {:else if pkg}
       {#key pkg.id}<ChooseFiles {pkg} onclose={next} />{/key}
     {:else}
       <AddLinks

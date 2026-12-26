@@ -43,7 +43,7 @@
 
 <div data-slot="stack">
   <DialogTitle>Add links</DialogTitle>
-  <DialogDescription>To files or folders on Mega, one or many. You choose the files next.</DialogDescription>
+  <DialogDescription>To files or folders on Mega, or to Filecrypt, one or many. You choose the files next.</DialogDescription>
 </div>
 <Textarea
   rows={4}

@@ -11,8 +11,12 @@ export type Package = {
   name: string;
   /** The folder someone chose, which is also what it is called then, or empty. */
   folder: string;
-  state: "listing" | "choosing" | "ready" | "failed";
+  /** `opening` is a container that waits for the links on its page. */
+  state: "opening" | "listing" | "choosing" | "ready" | "failed";
   error: string;
+  /** Links in a container to sites that aren't supported, and ones with nothing behind them any more. */
+  skipped: number;
+  gone: number;
   files: File[];
 };
 

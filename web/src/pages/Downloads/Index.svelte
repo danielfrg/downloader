@@ -85,7 +85,7 @@
     const pkg = packages.find((p) => p.id === checking);
     if (checking === null || pkg?.state === "listing") return;
     checking = null;
-    if (pkg?.state === "choosing") choose(pkg.id);
+    if (pkg?.state === "choosing" || pkg?.state === "opening") choose(pkg.id);
     else if (pkg?.state === "ready") notice = `Nothing new in ${pkg.folder || pkg.name}.`;
   });
 
@@ -163,7 +163,7 @@
           <PackageTable {rows} selected={selectedId} onselect={(id) => (selectedId = id)} onopen={choose} />
         {:else}
           <p class="empty">
-            {all.length === 0 ? "Nothing here yet. Add a link to a file or folder on Mega." : "Nothing matches."}
+            {all.length === 0 ? "Nothing here yet. Add a link to a file or folder on Mega, or to Filecrypt." : "Nothing matches."}
           </p>
         {/if}
       </div>

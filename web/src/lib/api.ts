@@ -28,6 +28,9 @@ export async function addLinks(links: string[], folder: string): Promise<Package
   return (await send("POST", "/downloads", { links, folder })).json();
 }
 
+/** Gives a container the links on its page. Its files are there to choose from a bit later. */
+export const giveLinks = (id: number, links: string[], name: string) =>
+  send("POST", `/downloads/${id}/links`, { links, name });
 export const chooseFiles = (id: number, files: number[]) => send("POST", `/downloads/${id}/choose`, { files });
 export const checkPackage = (id: number) => send("POST", `/downloads/${id}/check`);
 export const removePackage = (id: number) => send("DELETE", `/downloads/${id}`);

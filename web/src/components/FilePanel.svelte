@@ -6,7 +6,7 @@
   import { Table, TableBody, TableCell, TableRow } from "../design-system/custom/table";
   import { retryFile } from "../lib/api";
   import { bytes, count, duration } from "../lib/format";
-  import { describeFile, type Row } from "../lib/status";
+  import { describeFile, leftOut, type Row } from "../lib/status";
   import type { File } from "../lib/types";
   import ProgressBar from "./ProgressBar.svelte";
 
@@ -34,7 +34,7 @@
       {#if pkg.error}
         <span class="error">{pkg.error}</span>
       {:else if pkg.files.length > 0}
-        {count(pkg.files.length, "file")}, {row.chosen} chosen
+        {count(pkg.files.length, "file")}, {row.chosen} chosen{leftOut(pkg)}
       {/if}
     </span>
   </header>

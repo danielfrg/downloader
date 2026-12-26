@@ -1,7 +1,12 @@
 // Click'n'Load: a button on a page that gives its links to a download manager. The script in
 // `web/public/` sends them here, after the # of the address.
 
-export type HandedOver = { links: string[]; name: string };
+export type HandedOver = {
+  links: string[];
+  name: string;
+  /** The container whose page the links are from, or empty. */
+  container: string;
+};
 
 const START = "#clicknload?";
 
@@ -10,6 +15,12 @@ let fields: URLSearchParams | null = null;
 if (location.hash.startsWith(START)) {
   fields = new URLSearchParams(location.hash.slice(START.length));
   history.replaceState(history.state, "", location.pathname + location.search);
+}
+
+/** What tells containers apart, like in `server/internal/filecrypt/links.blood`, or null for any other link. */
+export function containerId(link: string): string | null {
+  const container = /^https?:\/\/(?:www\.)?filecrypt\.(?:cc|co|to)\/Container\/([A-Za-z0-9]{1,32})(?:\.html)?(?:[?#].*)?$/;
+  return container.exec(link)?.[1] ?? null;
 }
 
 /** What a button sent, once, or null. Fails when it can't be read. */
@@ -26,7 +37,8 @@ async function read(sent: URLSearchParams): Promise<HandedOver> {
   // What it is filled up with at the end isn't part of a link either.
   const links = text.split(/[\s\u0000-\u001f]+/).filter(Boolean);
   if (links.length === 0) throw new Error("Click'n'Load sent no links");
-  return { links, name: sent.get("package") ?? "" };
+  const container = sent.get("container") ?? "";
+  return { links, name: sent.get("package") ?? "", container: containerId(container) ? container : "" };
 }
 
 /** AES-CBC, where the key is also what it starts with. */

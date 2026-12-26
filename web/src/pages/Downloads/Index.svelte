@@ -11,8 +11,8 @@
   import LinkDialog from "../../components/LinkDialog.svelte";
   import PackageTable from "../../components/PackageTable.svelte";
   import { ThemeToggle } from "../../design-system/custom/theme-toggle";
-  import { checkPackage, refresh, removePackage } from "../../lib/api";
-  import { handedOver, type HandedOver } from "../../lib/clicknload";
+  import { checkPackage, giveLinks, refresh, removePackage } from "../../lib/api";
+  import { containerId, handedOver, type HandedOver } from "../../lib/clicknload";
   import { bytes } from "../../lib/format";
   import { STATUSES, toRow, type Status } from "../../lib/status";
   import type { AppStatus, Package } from "../../lib/types";
@@ -62,7 +62,18 @@
     const sent = handedOver();
     if (!sent) return;
     await attempt(sent.then((links) => (handed = links)));
-    if (handed) isDialogOpen = true;
+    if (!handed) return;
+    // Only for a container that waits for them. Any page can open this one with links, so for the rest someone
+    // is asked first.
+    const { container, links, name } = handed;
+    const waiting = container && packages.find((p) => p.state === "opening" && containerId(p.link) === containerId(container));
+    if (!waiting) {
+      isDialogOpen = true;
+      return;
+    }
+    handed = null;
+    await attempt(giveLinks(waiting.id, links, name));
+    if (!actionError) choose(waiting.id);
   });
 
   async function attempt(action: Promise<unknown>) {

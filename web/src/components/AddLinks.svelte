@@ -5,15 +5,15 @@
   import { Input } from "@ui-sdk/svelte/input";
   import { Label } from "@ui-sdk/svelte/label";
   import { Textarea } from "@ui-sdk/svelte/textarea";
-  import { addLinks } from "../lib/api";
-  import type { HandedOver } from "../lib/clicknload";
+  import { addLinks, giveLinks } from "../lib/api";
+  import { containerId, type HandedOver } from "../lib/clicknload";
   import { toFolder, whileTyping } from "../lib/folder";
   import type { Package } from "../lib/types";
 
   let { handed, onadded }: { handed: HandedOver | null; onadded: (packages: Package[]) => void } = $props();
 
   // Only to begin with.
-  let text = $state(untrack(() => handed?.links.join("\n") ?? ""));
+  let text = $state(untrack(() => handed?.container || (handed?.links.join("\n") ?? "")));
   let folder = $state(untrack(() => toFolder(handed?.name ?? "")));
   let error = $state("");
 
@@ -23,7 +23,13 @@
     if (links.length === 0) return;
     error = "";
     try {
-      onadded(await addLinks(links, toFolder(folder)));
+      const packages = await addLinks(links, toFolder(folder));
+      if (handed?.container) {
+        const id = containerId(handed.container);
+        const container = packages.find((p) => containerId(p.link) === id);
+        if (container) await giveLinks(container.id, handed.links, handed.name);
+      }
+      onadded(packages);
     } catch (e) {
       error = (e as Error).message;
     }

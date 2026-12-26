@@ -5,14 +5,14 @@ const MAX_ATTEMPTS: i64 = 5
 const FIRST_WAIT_MS: i64 = 15_000
 
 @derive(sql.Row)
-struct PackageRow { id: i64, link: str, name: str, folder: str, state: str, error: str }
+struct PackageRow { id: i64, link: str, name: str, folder: str, state: str, error: str, skipped: i64, gone: i64 }
 
 @derive(sql.Row)
 struct FileRow { id: i64, package_id: i64, name: str, folder: str, size: u64, status: str, known: bool, error: str, retry_at: i64 }
 
 /// Everything on the list, newest first.
 pub fn list() -> Vec<Package> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT id, link, name, folder, state, error FROM packages ORDER BY id DESC".query_as<PackageRow>()?
+    let rows = sql"SELECT id, link, name, folder, state, error, skipped, gone FROM packages ORDER BY id DESC".query_as<PackageRow>()?
     let files = sql"""
         SELECT id, package_id, name, folder, size, status, ${known()} AS known, error, retry_at FROM files
         ORDER BY package_id DESC, folder, name, id
@@ -28,7 +28,7 @@ pub fn list() -> Vec<Package> needs { sql.Db } fails { sql.Error } {
         }
         packages.push(Package {
             id: row.id, link: row.link.clone(), name: row.name.clone(), folder: row.folder.clone(), state: row.state.clone(),
-            error: row.error.clone(), files: own,
+            error: row.error.clone(), skipped: row.skipped, gone: row.gone, files: own,
         })
     }
     packages
@@ -68,12 +68,50 @@ pub fn add(link: str, folder: str, start: bool) -> i64 needs { sql.Db } fails { 
     """.returning_one<Id>()?.id
 }
 
-/// Looks for new files behind a link. Someone only has to choose when there are any. False when there is
-/// no such package.
-pub fn check(package: i64) -> bool needs { sql.Db } fails { sql.Error } {
+/// Puts a container on the list, or waits again for the links of one that is there, and returns its id. Someone
+/// has to open its page, and then `give` it the links. The files go in `folder`, like with `add`.
+pub fn add_container(link: str, folder: str) -> i64 needs { sql.Db } fails { sql.Error } {
     sql"""
-        UPDATE packages SET state = 'listing', error = '', start = 0, attempts = 0, retry_at = 0,
-            ask = CASE WHEN state = 'choosing' THEN 1 ELSE 0 END
+        INSERT INTO packages (link, name, folder, state, error, start, ask, attempts, retry_at, container)
+        VALUES ($link, '', $folder, 'opening', '', 0, 1, 0, 0, 1)
+        ON CONFLICT (link) DO UPDATE
+        SET state = 'opening', error = '', ask = 1, attempts = 0, retry_at = 0,
+            folder = CASE WHEN excluded.folder = '' THEN packages.folder ELSE excluded.folder END
+        RETURNING id
+    """.returning_one<Id>()?.id
+}
+
+/// Gives a container the links on its page, in the place of the ones it had. `skipped` is how many others there
+/// were. Someone always has to choose the files. False when there is no such container.
+pub fn give(package: i64, links: [str], skipped: i64, name: str) -> bool needs { sql.Db } fails { sql.Error } {
+    // It can become a folder.
+    let title = name.trim().replace("/", "_")
+    let state = if links.is_empty() { "failed" } else { "listing" }
+    let error = if links.is_empty() { "none of its links can be downloaded from here" } else { "" }
+    sql.tx_write({ mut tx =>
+        let changed = tx.exec(sql"""
+            UPDATE packages SET state = $state, error = $error, skipped = $skipped, gone = 0, ask = 1, attempts = 0, retry_at = 0,
+                name = CASE WHEN $title <> '' THEN $title WHEN name = '' THEN 'Filecrypt' ELSE name END
+            WHERE id = $package AND container = 1
+        """)?
+        if changed == 0 { return false }
+        tx.exec(sql"DELETE FROM links WHERE package_id = $package")?
+        for link in links {
+            tx.exec(sql"INSERT INTO links (package_id, link) VALUES ($package, $link) ON CONFLICT (package_id, link) DO NOTHING")?
+        }
+        true
+    })?
+}
+
+/// Looks for new files behind a link. Someone only has to choose when there are any. Only its page knows what
+/// is new in a container, so that waits for its links, unless the ones it has weren't listed yet. False when
+/// there is no such package.
+pub fn check(package: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let links = sql"SELECT count(*) FROM links WHERE package_id = $package".scalar<i64>()?
+    sql"""
+        UPDATE packages SET state = CASE WHEN container = 1 AND (state <> 'failed' OR $links = 0) THEN 'opening' ELSE 'listing' END,
+            error = '', start = 0, attempts = 0, retry_at = 0,
+            ask = CASE WHEN container = 1 OR state = 'choosing' THEN 1 ELSE 0 END
         WHERE id = $package
     """.exec()? > 0
 }
@@ -105,6 +143,7 @@ pub fn remove(package: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx =>
         let files = tx.query_as<Id>(sql"SELECT id FROM files WHERE package_id = $package")?
         tx.exec(sql"DELETE FROM files WHERE package_id = $package")?
+        tx.exec(sql"DELETE FROM links WHERE package_id = $package")?
         tx.exec(sql"DELETE FROM packages WHERE id = $package")?
         [f.id for f in files]
     })?
@@ -114,7 +153,13 @@ pub fn remove(package: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
 struct Id { id: i64 }
 
 @derive(sql.Row)
-struct FolderRow { folder: str }
+struct PlaceRow { name: str, folder: str, container: bool }
+
+@derive(sql.Row)
+struct LinkRow { link: str }
+
+/// What a site said is behind a link.
+pub struct Found { site: str, listing: bdownloader.sites.Listing }
 
 /// A link to look at.
 @derive(sql.Row, Eq, Show)
@@ -128,20 +173,34 @@ pub fn next_unlisted() -> Option<Unlisted> needs { sql.Db, std.sys.Clock } fails
     """.query_opt<Unlisted>()?
 }
 
-/// The site said what is behind a link: offers the files that weren't there the last time.
-pub fn listed(package: Unlisted, site: str, listing: bdownloader.sites.Listing) needs { sql.Db } fails { sql.Error } {
+/// The links to ask the sites about: the ones a container was given, or the package's own.
+pub fn links_of(package: Unlisted) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT link FROM links WHERE package_id = ${package.id} ORDER BY rowid".query_as<LinkRow>()?
+    if rows.is_empty() { return [package.link.clone()] }
+    [row.link.clone() for row in rows]
+}
+
+/// The sites said what is behind the links: offers the files that weren't there the last time. `gone` is how
+/// many links have nothing behind them any more.
+pub fn listed(package: Unlisted, found: [Found], gone: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut tx =>
         // It was removed while the site was asked.
-        let own = tx.query_as<FolderRow>(sql"SELECT folder FROM packages WHERE id = ${package.id}")?
+        let own = tx.query_as<PlaceRow>(sql"SELECT name, folder, container FROM packages WHERE id = ${package.id}")?
         if own.is_empty() { return }
-        for file in listing.files {
-            let folder = place(own[0].folder, file.folder)
-            tx.exec(sql"""
-                INSERT INTO files (package_id, site, remote_id, name, folder, size, source, status, error, attempts, retry_at)
-                VALUES (${package.id}, $site, ${file.id}, ${file.name}, $folder, ${file.size}, ${file.source}, 'offered', '', 0, 0)
-                ON CONFLICT (package_id, site, remote_id) DO UPDATE
-                SET name = excluded.name, folder = excluded.folder, size = excluded.size, source = excluded.source
-            """)?
+        let name = own[0].name.clone()
+        // The files of a container belong together, also when they come from different links.
+        let chosen = if own[0].container && own[0].folder.is_empty() { name.clone() } else { own[0].folder.clone() }
+        for one in found {
+            if !own[0].container { name = one.listing.name.clone() }
+            for file in one.listing.files {
+                let folder = place(chosen, file.folder)
+                tx.exec(sql"""
+                    INSERT INTO files (package_id, site, remote_id, name, folder, size, source, status, error, attempts, retry_at)
+                    VALUES (${package.id}, ${one.site}, ${file.id}, ${file.name}, $folder, ${file.size}, ${file.source}, 'offered', '', 0, 0)
+                    ON CONFLICT (package_id, site, remote_id) DO UPDATE
+                    SET name = excluded.name, folder = excluded.folder, size = excluded.size, source = excluded.source
+                """)?
+            }
         }
         if package.start {
             tx.exec(sql"""
@@ -151,7 +210,7 @@ pub fn listed(package: Unlisted, site: str, listing: bdownloader.sites.Listing) 
         }
         let new = tx.scalar<i64>(sql"SELECT count(*) FROM files WHERE package_id = ${package.id} AND status = 'offered'")?
         let state = if !package.start && (package.ask || new > 0) { "choosing" } else { "ready" }
-        tx.exec(sql"UPDATE packages SET state = $state, name = ${listing.name}, error = '' WHERE id = ${package.id}")?
+        tx.exec(sql"UPDATE packages SET state = $state, name = $name, gone = $gone, error = '' WHERE id = ${package.id}")?
         ()
     })?
 }

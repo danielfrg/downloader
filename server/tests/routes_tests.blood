@@ -22,7 +22,7 @@ layer TestDownloads: bdownloader.services.Downloads {
             id: 3, name: "a.mkv", folder: "Show", size: 10, status: "downloading", known: false, error: "", retry_at: 0, done: 4, speed: 2,
         }
         [bdownloader.downloads.Package {
-            id: 7, link: "https://site.example/show", name: "Show", folder: "", state: "ready", error: "", files: [file],
+            id: 7, link: "https://site.example/show", name: "Show", folder: "", state: "ready", error: "", skipped: 0, gone: 0, files: [file],
         }]
     }
     fn choose(package: i64, _files: [i64]) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
@@ -50,7 +50,7 @@ bundle TestApp = {
     std.sys.MemFs,
 }
 
-const PACKAGE: str = r#"{"id":7,"link":"https://site.example/show","name":"Show","folder":"","state":"ready","error":"","files":[{"id":3,"name":"a.mkv","folder":"Show","size":10,"status":"downloading","known":false,"error":"","retryAt":0,"done":4,"speed":2}]}"#
+const PACKAGE: str = r#"{"id":7,"link":"https://site.example/show","name":"Show","folder":"","state":"ready","error":"","skipped":0,"gone":0,"files":[{"id":3,"name":"a.mkv","folder":"Show","size":10,"status":"downloading","known":false,"error":"","retryAt":0,"done":4,"speed":2}]}"#
 const JSON: str = "Content-Type: application/json\r\n"
 const CALL: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#
 

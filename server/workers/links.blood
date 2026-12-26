@@ -11,17 +11,35 @@ pub fn serve() needs { sql.Db, bdownloader.services.Sites, std.sys.Clock, std.sy
     }
 }
 
-/// Looks at one link. False when there is none.
+/// Looks at one package. False when there is none.
 pub fn work() -> bool needs { sql.Db, bdownloader.services.Sites, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     let package = bdownloader.downloads.next_unlisted()? ?? return false
-    let result = try bdownloader.services.Sites.list(package.link)
-    match result {
-        .Ok(listing) => bdownloader.downloads.listed(package, bdownloader.services.Sites.site(package.link), listing)?,
-        .Err(error) => {
-            // Without the link, because it has the key.
-            std.sys.Stdio.eprintln("package ${package.id}: ${std.text.show(error)}")
-            bdownloader.downloads.not_listed(package, error)?
+    let links = bdownloader.downloads.links_of(package)?
+    let found: Vec<bdownloader.downloads.Found> = []
+    let gone = 0i64
+    for link in links {
+        let result = try bdownloader.services.Sites.list(link)
+        match result {
+            .Ok(listing) => found.push(bdownloader.downloads.Found { site: bdownloader.services.Sites.site(link), listing: listing.clone() }),
+            // The other links can still be good.
+            .Err(.Broken { .. }) if links.len() > 1 => { gone += 1 }
+            .Err(error) => {
+                not_listed(package, error)?
+                return true
+            }
         }
     }
+    if found.is_empty() {
+        not_listed(package, .Broken { message: "nothing is behind its links any more" })?
+    } else {
+        bdownloader.downloads.listed(package, found, gone)?
+    }
     true
+}
+
+fn not_listed(package: bdownloader.downloads.Unlisted, error: bdownloader.sites.Error)
+    needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    // Without the link, because it has the key.
+    std.sys.Stdio.eprintln("package ${package.id}: ${std.text.show(error)}")
+    bdownloader.downloads.not_listed(package, error)?
 }

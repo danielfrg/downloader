@@ -1,0 +1,59 @@
+namespace bdownloader.downloads
+
+/// A file to download.
+@derive(sql.Row, Eq, Show)
+pub struct Job { id: i64, site: str, remote_id: str, name: str, folder: str, source: str, attempts: i64 }
+
+/// The next file to download. No other worker gets it.
+pub fn take() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql"""
+        UPDATE files SET status = 'downloading', error = ''
+        WHERE id = (SELECT id FROM files WHERE status = 'queued' AND retry_at <= $now ORDER BY id LIMIT 1)
+        RETURNING id, site, remote_id, name, folder, source, attempts
+    """.returning_opt<Job>()?
+}
+
+/// Whether a file is still on the list, being downloaded.
+pub fn is_wanted(file: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM files WHERE id = $file AND status = 'downloading'".scalar<i64>()? > 0
+}
+
+/// Whether a file is still on the list.
+pub fn is_on_list(file: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM files WHERE id = $file".scalar<i64>()? > 0
+}
+
+/// A file is there. From now on it is known, also when its package is removed.
+pub fn finish(job: Job, path: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql.tx_write({ mut tx =>
+        tx.exec(sql"UPDATE files SET status = 'finished', error = '' WHERE id = ${job.id}")?
+        tx.exec(sql"""
+            INSERT INTO finished (site, remote_id, path, finished_at) VALUES (${job.site}, ${job.remote_id}, $path, $now)
+            ON CONFLICT (site, remote_id) DO UPDATE SET path = excluded.path, finished_at = excluded.finished_at
+        """)?
+        ()
+    })?
+}
+
+/// A file isn't there: it is tried again later, or not.
+pub fn give_back(job: Job, error: bdownloader.sites.Error) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let next = after(error, job.attempts)
+    let status = if next.is_over { "failed" } else { "queued" }
+    let retry_at = now_ms() + next.wait_ms
+    let _ = sql"""
+        UPDATE files SET status = $status, error = ${next.message}, attempts = ${next.attempts}, retry_at = $retry_at
+        WHERE id = ${job.id} AND status = 'downloading'
+    """.exec()?
+}
+
+/// Downloads a file right away, or again when it is there already. False when there is no such file.
+pub fn retry(file: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if !is_on_list(file)? { return false }
+    let _ = sql"""
+        UPDATE files SET status = 'queued', error = '', attempts = 0, retry_at = 0
+        WHERE id = $file AND status <> 'downloading'
+    """.exec()?
+    true
+}

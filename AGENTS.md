@@ -1,7 +1,7 @@
 # Agent instructions
 
 bdownloader is a self-hosted download manager written in Blood, in the spirit of JDownloader and pyLoad.
-It is a hello world so far: see [PLAN.md](PLAN.md) for what comes next.
+It downloads from Mega: see [PLAN.md](PLAN.md) for what comes next.
 
 The sources of both are good references for how a site works: `~/code/pyload` and `~/code/jdownloader`.
 Learn from them, but don't copy their code: they have their own licenses.
@@ -14,7 +14,8 @@ Laravel-like. In `server/`:
 - `bootstrap/`: puts settings, services and routes together
 - `routes/`: every URL, in one place
 - `handlers/`: one per resource: reads the request, returns the response
-- `services/`: what handlers use, swappable in tests
+- `services/`: what handlers and workers use, swappable in tests
+- `workers/`: what runs in the background: listing links and downloading files
 - `internal/`: code that knows nothing about HTTP
 - `tests/`: tests that go through the routes
 
@@ -25,7 +26,14 @@ There are three ways in, over the same services. What one can do, the others sho
 - `routes/api.blood`: the JSON API, under `/api`.
 - `/mcp`: for agents. `internal/mcp/` has the protocol, and `handlers/mcp.blood` the tools.
 
-There is no login. MCP refuses requests from pages of other sites.
+There is no login. `routes/own_pages.blood` refuses changes from pages of other sites.
+
+The server answers requests in one thread, so a handler must never wait for the network: it writes to the
+database, and a worker does the rest.
+
+A new site is a folder in `internal/`, like `internal/mega/`, that lists a link and downloads a file, and an
+entry in `services/sites.blood`. The id it gives a file must stay the same, because that is how a file that
+was downloaded already is recognized.
 
 ## Web client structure
 

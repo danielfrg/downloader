@@ -1,0 +1,120 @@
+/// The keys and encrypted bytes were made with OpenSSL.
+namespace bdownloader.mega
+
+test "AES gives what the standard says, and takes it back" {
+    let key: Vec<u8> = [i.to_u8() for i in 0u64..16]
+    let plain: Vec<u8> = [(i * 17).to_u8() for i in 0u64..16]
+    let aes = Aes.new(Block.load(key, 0))
+    let made = aes.encrypt(Block.load(plain, 0))
+    assert made == Block { a: 0x69c4e0d8, b: 0x6a7b0430, c: 0xd8cdb780, d: 0x70b4c55a }
+    assert aes.decrypt(made) == Block.load(plain, 0)
+}
+
+fn sample(size: u64) -> Vec<u8> { [((i * 7 + i / 251) % 256).to_u8() for i in 0..size] }
+
+/// Whether a sample of `size` bytes is right with `key`, in pieces of `step`.
+fn check(size: u64, key: str, step: u64, last: [u8]) -> bool fails { bdownloader.sites.Error } {
+    let key = FileKey.from_bytes(decode(key)?)?
+    let bytes = sample(size)
+    // Encrypting is the same as decrypting.
+    let encrypting = Contents.new(key)
+    encrypting.decrypt(mut bytes)
+    if bytes[size - 4..size] != last { return false }
+    let contents = Contents.new(key)
+    let at = 0u64
+    while at < size {
+        let end = std.num.min(at + step, size)
+        contents.decrypt(mut bytes[at..end])
+        at = end
+    }
+    bytes == sample(size) && contents.is_right()
+}
+
+test "a file is decrypted and checked, in pieces of any size" {
+    assert check(5, "ZGRkbGxsbGTUI5dq8ovDT2VmZ2hpamts3SmcZv-FzF8", 2, [0xd5, 0x0d, 0xe0, 0x6a])?
+    assert check(40, "ZGRkbGxsbGSWfkCi5yt1emVmZ2hpamtsn3RLruolemo", 7, [0x71, 0x35, 0x89, 0xbd])?
+    let big = "ZGRkbGxsbGTCvUAUaZYBXWVmZ2hpamtsy7dLGGSYDk0"
+    for step in [1u64, 1000, 65_536, 400_000] { assert check(400_000, big, step, [0x3b, 0x52, 0xf8, 0xbf])? }
+}
+
+test "a changed file isn't right" {
+    let key = FileKey.from_bytes(decode("ZGRkbGxsbGSWfkCi5yt1emVmZ2hpamtsn3RLruolemo")?)?
+    let bytes = sample(40)
+    let whole = Contents.new(key)
+    whole.skip(mut bytes)
+    assert whole.is_right()
+    bytes[20] = bytes[20] ^ 1
+    let changed = Contents.new(key)
+    changed.skip(mut bytes)
+    assert !changed.is_right()
+}
+
+test "links are read, old and new" {
+    let file = Link { id: "abc-1_2D", key: "KEY", is_folder: false, inside: .None }
+    assert Link.parse("https://mega.nz/file/abc-1_2D#KEY") == .Some(file.clone())
+    assert Link.parse(" https://mega.co.nz/#!abc-1_2D!KEY ") == .Some(file)
+    let folder = Link { id: "abc", key: "KEY", is_folder: true, inside: .None }
+    assert Link.parse("https://mega.nz/folder/abc#KEY") == .Some(folder.clone())
+    assert Link.parse("https://mega.nz/#F!abc!KEY") == .Some(folder.clone())
+    assert Link.parse("https://mega.nz/folder/abc#KEY/file/in") == .Some(Link { inside: .Some("in"), ..folder })
+    assert clean("https://mega.nz/#F!abc!KEY!in") == .Some("https://mega.nz/folder/abc#KEY/folder/in")
+    assert clean("https://mega.co.nz/#!abc!KEY") == .Some("https://mega.nz/file/abc#KEY")
+    for bad in ["", "https://example.com/file/abc#KEY", "https://mega.nz/file/abc", "https://mega.nz/file/a\"b#KEY", "https://mega.nz/"] {
+        assert clean(bad) is .None
+    }
+}
+
+const FOLDER_KEY: str = "MjM0NTY3ODk6Ozw9Pj9AQQ"
+const NAME: str = "HBhdUyTNYrtufr4HW9o_RQoHafcrA8kBRIc6RwEmEFc"
+const DIR_KEY: str = "zKoTyxyZBHfOrjgOEr5XKA"
+const FILE_KEY: str = "uv49EaaFJBaiKAGXkz8rGgz7_H28EHUsetYRBI5CCBc"
+
+/// A folder with a file, and one in another folder.
+layer FakeApi: Api {
+    fn ask(_folder: str, question: str) -> str fails { bdownloader.sites.Error } {
+        if question.contains("gone") { return "[-9]" }
+        if question.contains("\"a\":\"g\"") { return "[{\"s\":40,\"at\":\"$NAME\"}]" }
+        """
+        [{"f":[
+          {"h":"root","p":"out","t":1,"a":"$NAME","k":"root:$DIR_KEY"},
+          {"h":"one","p":"root","t":0,"a":"$NAME","k":"root:$FILE_KEY","s":40},
+          {"h":"sub","p":"root","t":1,"a":"$NAME","k":"root:$DIR_KEY"},
+          {"h":"two","p":"sub","t":0,"a":"$NAME","k":"other:xx/root:$FILE_KEY","s":7},
+          {"h":"bad","p":"root","t":0,"a":"$NAME","k":"","s":7}
+        ]}]
+        """
+    }
+}
+
+test "a folder is listed with what is in its folders" {
+    provide { FakeApi } {
+        let all = list("https://mega.nz/folder/shared#$FOLDER_KEY")?
+        assert all.name == "Té st.mkv"
+        assert all.files.len() == 2
+        assert all.files[0].id == "one"
+        assert all.files[0].folder == "Té st.mkv"
+        assert all.files[0].size == 40
+        assert all.files[0].source == r#"{"folder":"shared","id":"one","key":"ZGRkbGxsbGSWfkCi5yt1emVmZ2hpamtsn3RLruolemo"}"#
+        assert all.files[1].id == "two"
+        assert all.files[1].folder == "Té st.mkv/Té st.mkv"
+
+        let sub = list("https://mega.nz/folder/shared#$FOLDER_KEY/folder/sub")?
+        assert sub.files.len() == 1
+        assert sub.files[0].folder == "Té st.mkv"
+        let one = list("https://mega.nz/folder/shared#$FOLDER_KEY/file/one")?
+        assert one.files.len() == 1
+        assert one.files[0].id == "one"
+        assert one.files[0].folder == ""
+    }
+}
+
+test "what is gone or has a wrong key is an error" {
+    provide { FakeApi } {
+        let key = "ZGRkbGxsbGSWfkCi5yt1emVmZ2hpamtsn3RLruolemo"
+        assert list("https://mega.nz/file/here#$key")?.files[0].name == "Té st.mkv"
+        assert (try list("https://mega.nz/file/gone#$key")).err() == .Some(.Broken { message: "it isn't on Mega anymore" })
+        assert (try list("https://mega.nz/file/here#ZGRkbGxsbGTUI5dq8ovDT2VmZ2hpamts3SmcZv-FzF8")).is_ok()
+        assert (try list("https://mega.nz/file/here#AGRkbGxsbGSWfkCi5yt1emVmZ2hpamtsn3RLruolemo")).is_err()
+        assert (try list("https://mega.nz/file/here#short")).is_err()
+    }
+}

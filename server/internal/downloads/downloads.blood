@@ -1,0 +1,128 @@
+/// The list of downloads: what was added, what still has to be downloaded, and what was downloaded
+/// already. It is in the database, so it is still there after a restart.
+namespace bdownloader.downloads
+
+/// A link that was added, with its files.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Package {
+    id: i64,
+    link: str,
+    /// Empty until the site said what is behind the link.
+    name: str,
+    /// `listing` until the site said what is behind the link, or `failed` when it didn't. Then `choosing`
+    /// until someone said which files to download, and `ready`.
+    state: str,
+    /// Why the site couldn't be asked, or empty.
+    error: str,
+    files: Vec<File>,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct File {
+    id: i64,
+    name: str,
+    /// Where it goes in the downloads folder, like `Show/Season 1`, or empty.
+    folder: str,
+    size: u64,
+    /// `offered` until someone chose, and then `skipped`, or `queued`, `downloading`, `finished` or `failed`.
+    status: str,
+    /// Whether it was downloaded before, or is being downloaded with another link.
+    known: bool,
+    /// What went wrong the last time, or empty.
+    error: str,
+    /// When a queued file is tried, if it isn't right away. Milliseconds since 1970, like all times here.
+    retry_at: i64,
+    /// How many bytes are there, and how many arrive in a second.
+    done: u64,
+    speed: u64,
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// There is no such package or file.
+    NotFound,
+    /// No site we know has links like this.
+    Unsupported { link: str },
+    /// The database can't be used.
+    Storage { message: str },
+}
+
+const MIGRATIONS: [sql.Migration; 2] = [
+    sql.Migration { version: 1, name: "downloads", up: """
+        CREATE TABLE packages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            link TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            state TEXT NOT NULL,
+            error TEXT NOT NULL,
+            again INTEGER NOT NULL,
+            attempts INTEGER NOT NULL,
+            retry_at INTEGER NOT NULL,
+            new_files INTEGER NOT NULL,
+            known_files INTEGER NOT NULL
+        );
+        CREATE TABLE files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            package_id INTEGER NOT NULL REFERENCES packages (id),
+            site TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            folder TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT NOT NULL,
+            attempts INTEGER NOT NULL,
+            retry_at INTEGER NOT NULL,
+            UNIQUE (site, remote_id)
+        );
+        CREATE INDEX files_by_package ON files (package_id);
+        CREATE INDEX files_by_status ON files (status, retry_at);
+        CREATE TABLE finished (
+            site TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            finished_at INTEGER NOT NULL,
+            PRIMARY KEY (site, remote_id)
+        );
+    """ },
+    // Files wait until they are chosen, and a file can be behind more than one link.
+    sql.Migration { version: 2, name: "choosing", up: """
+        CREATE TABLE chosen_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            package_id INTEGER NOT NULL REFERENCES packages (id),
+            site TEXT NOT NULL,
+            remote_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            folder TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT NOT NULL,
+            attempts INTEGER NOT NULL,
+            retry_at INTEGER NOT NULL,
+            UNIQUE (package_id, site, remote_id)
+        );
+        INSERT INTO chosen_files (id, package_id, site, remote_id, name, folder, size, source, status, error, attempts, retry_at)
+            SELECT id, package_id, site, remote_id, name, folder, size, source, status, error, attempts, retry_at FROM files;
+        DROP TABLE files;
+        ALTER TABLE chosen_files RENAME TO files;
+        CREATE INDEX files_by_identity ON files (site, remote_id);
+        CREATE INDEX files_by_status ON files (status, retry_at);
+        ALTER TABLE packages ADD COLUMN start INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE packages ADD COLUMN ask INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE packages DROP COLUMN again;
+        ALTER TABLE packages DROP COLUMN new_files;
+        ALTER TABLE packages DROP COLUMN known_files;
+    """ },
+]
+
+/// Gets the database ready. What was being downloaded when the app stopped goes on.
+pub fn start() needs { sql.Db } fails { sql.Error } {
+    sql.migrate(MIGRATIONS)?
+    let _ = sql"UPDATE files SET status = 'queued' WHERE status = 'downloading'".exec()?
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }

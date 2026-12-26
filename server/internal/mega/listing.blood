@@ -1,0 +1,115 @@
+namespace bdownloader.mega
+
+/// What is needed to download a file later: `RemoteFile.source`.
+@derive(std.Json, Eq, Show)
+struct Source {
+    /// The shared folder it is in, or empty.
+    folder: str,
+    id: str,
+    /// The file's own key.
+    key: str,
+}
+
+/// Something in a folder.
+struct Node { id: str, parent: str, is_file: bool, name: str, size: u64, key: str }
+
+/// Folders in folders in folders...
+const MAX_DEPTH: u64 = 64
+
+/// The files behind a link.
+pub fn list(link: str) -> bdownloader.sites.Listing needs { Api } fails { bdownloader.sites.Error } {
+    let link = Link.parse(link) ?? fail .Broken { message: "this isn't a link to a file or folder on Mega" }
+    if link.is_folder { list_folder(link)? } else { list_file(link)? }
+}
+
+fn list_file(link: Link) -> bdownloader.sites.Listing needs { Api } fails { bdownloader.sites.Error } {
+    let key = FileKey.from_bytes(decode(link.key)?)?
+    // Without `g`, this doesn't count as a download.
+    let answer = ask("", "{\"a\":\"g\",\"p\":\"${link.id}\"}")?
+    let name = read_name(text(answer, "at"), key.aes)?
+    let file = bdownloader.sites.RemoteFile {
+        id: link.id.clone(), name: name.clone(), folder: "", size: size_of(answer),
+        source: std.json.encode(Source { folder: "", id: link.id.clone(), key: link.key.clone() }),
+    }
+    bdownloader.sites.Listing { name, files: [file] }
+}
+
+fn list_folder(link: Link) -> bdownloader.sites.Listing needs { Api } fails { bdownloader.sites.Error } {
+    let folder_key = decode(link.key)?
+    if folder_key.len() != 16 { fail .Broken { message: "the key in the link isn't complete" } }
+    let answer = ask(link.id, "{\"a\":\"f\",\"c\":1,\"r\":1,\"ca\":1}")?
+    let found = answer.get("f") ?? fail .Failed { message: "Mega sent no files" }
+    let .List { items } = found else { fail .Failed { message: "Mega sent no files" } }
+
+    let nodes: Vec<Node> = []
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    // The shared folder comes first.
+    let root = if items.len() > 0 { text(items[0], "h") } else { "" }
+    for i in 0..items.len() {
+        let node = read_node(items[i], root, Block.load(folder_key, 0)) ?? continue
+        places.insert(node.id.clone(), nodes.len())
+        nodes.push(move node)
+    }
+
+    let top = link.inside ?? root
+    let start = places.get_cloned(top) ?? fail .Broken { message: "it isn't in that folder on Mega" }
+    let files: Vec<bdownloader.sites.RemoteFile> = []
+    for node in nodes {
+        if !node.is_file { continue }
+        let folder = path_below(node, top, nodes, places) ?? continue
+        files.push(bdownloader.sites.RemoteFile {
+            id: node.id.clone(), name: node.name.clone(), folder: in_folder(nodes[start], folder), size: node.size,
+            source: std.json.encode(Source { folder: link.id.clone(), id: node.id.clone(), key: node.key.clone() }),
+        })
+    }
+    bdownloader.sites.Listing { name: nodes[start].name.clone(), files }
+}
+
+/// `below` in the folder that the link is to. The link can also be to a file in a folder: that is in none.
+fn in_folder(start: Node, below: str) -> str {
+    if start.is_file { return "" }
+    let name = start.name.replace("/", "_")
+    if below.is_empty() { name } else { "$name/$below" }
+}
+
+/// `.None` for what isn't a file or folder, or has a key we can't read. The rest can still be downloaded.
+fn read_node(item: std.json.Value, root: str, folder_key: Block) -> Option<Node> {
+    let kind = number(item, "t") ?? return .None
+    if kind != 0 && kind != 1 { return .None }
+    let id = text(item, "h")
+    if !is_code(id) { return .None }
+    // `FOLDER:KEY/FOLDER:KEY`: the key is there for each folder that is shared.
+    let encrypted = ""
+    for pair in text(item, "k").split("/") {
+        let halves = pair.split(":")
+        if halves.len() == 2 && (encrypted.is_empty() || halves[0] == root) { encrypted = halves[1].clone() }
+    }
+    let key = read_key(encrypted, folder_key) ?? return .None
+    let is_file = kind == 0
+    if key.len() != (if is_file { 32 } else { 16 }) { return .None }
+    let name_key = if is_file { (FileKey.from_bytes(key) ?? return .None).aes } else { Block.load(key, 0) }
+    .Some(Node {
+        id, parent: text(item, "p"), is_file, name: read_name(text(item, "a"), name_key) ?? return .None,
+        size: size_of(item), key: std.enc.base64_str(key, .UrlNoPad),
+    })
+}
+
+/// The folders between `top` and `node`, or `.None` when it isn't in there.
+fn path_below(node: Node, top: str, nodes: Vec<Node>, places: std.BTreeMap<str, u64>) -> Option<str> {
+    if node.id == top { return .Some("") }
+    let names: Vec<str> = []
+    let parent = node.parent.clone()
+    for _ in 0..MAX_DEPTH {
+        if parent == top {
+            names.reverse()
+            return .Some(std.text.join(names, "/"))
+        }
+        let place = places.get_cloned(parent) ?? return .None
+        // A name with a slash must not look like two folders.
+        names.push(nodes[place].name.replace("/", "_"))
+        parent = nodes[place].parent.clone()
+    }
+    .None
+}
+
+fn size_of(value: std.json.Value) -> u64 { std.num.max(number(value, "s") ?? 0, 0).to_u64() }

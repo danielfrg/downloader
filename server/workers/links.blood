@@ -1,0 +1,27 @@
+namespace bdownloader.workers.links
+
+/// Asks the sites what is behind the links that were added. Runs until the app stops.
+pub fn serve() needs { sql.Db, bdownloader.services.Sites, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let is_idle = try { !work()? } catch { e => {
+            std.sys.Stdio.eprintln("links: the database can't be used: ${std.text.show(e)}")
+            true
+        } }
+        if is_idle { std.tasks.sleep(std.time.millis(500)) catch { std.tasks.Cancelled {} => return } }
+    }
+}
+
+/// Looks at one link. False when there is none.
+pub fn work() -> bool needs { sql.Db, bdownloader.services.Sites, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let package = bdownloader.downloads.next_unlisted()? ?? return false
+    let result = try bdownloader.services.Sites.list(package.link)
+    match result {
+        .Ok(listing) => bdownloader.downloads.listed(package, bdownloader.services.Sites.site(package.link), listing)?,
+        .Err(error) => {
+            // Without the link, because it has the key.
+            std.sys.Stdio.eprintln("package ${package.id}: ${std.text.show(error)}")
+            bdownloader.downloads.not_listed(package, error)?
+        }
+    }
+    true
+}

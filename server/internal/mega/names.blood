@@ -1,0 +1,41 @@
+namespace bdownloader.mega
+
+/// What Mega calls attributes: only the name is used.
+@derive(std.Json)
+struct Attributes { n: str }
+
+/// The name of a file or folder, from its encrypted attributes.
+fn read_name(attributes: str, key: Block) -> str fails { bdownloader.sites.Error } {
+    let bytes = decode(attributes)?
+    let aes = Aes.new(key)
+    let before = ZERO
+    let at = 0u64
+    while at + 16 <= bytes.len() {
+        let block = Block.load(bytes, at)
+        aes.decrypt(block).xor(before).store(mut bytes, at)
+        before = block
+        at += 16
+    }
+    let text = std.bytes.to_str(bytes) ?? fail .Broken { message: "the key in the link is wrong" }
+    if !text.starts_with("MEGA{") { fail .Broken { message: "the key in the link is wrong" } }
+    // Filled up with zeros.
+    let json = text.replace("MEGA{", "{").replace("\0", "")
+    (std.json.decode<Attributes>(json) ?? fail .Broken { message: "Mega sent a name that can't be read" }).n
+}
+
+/// Decrypts a key in a folder, with the folder's own.
+fn read_key(text: str, folder_key: Block) -> Vec<u8> fails { bdownloader.sites.Error } {
+    let bytes = decode(text)?
+    let aes = Aes.new(folder_key)
+    let at = 0u64
+    while at + 16 <= bytes.len() {
+        aes.decrypt(Block.load(bytes, at)).store(mut bytes, at)
+        at += 16
+    }
+    bytes
+}
+
+/// Mega's Base64: for URLs, without padding.
+fn decode(text: str) -> Vec<u8> fails { bdownloader.sites.Error } {
+    std.enc.base64_decode_vec(text.replace("=", ""), .UrlNoPad) ?? fail .Broken { message: "a key or name isn't complete" }
+}

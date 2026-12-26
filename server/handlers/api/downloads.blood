@@ -1,0 +1,41 @@
+namespace bdownloader.handlers.api.downloads
+
+@derive(std.Json, Eq, Show)
+pub struct NewLinks {
+    links: Vec<str>,
+    /// Downloads everything that is new, without asking which files.
+    @std.Json(default: true) start: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Choice {
+    /// The ids of the files to download.
+    files: Vec<i64>,
+}
+
+pub fn index() -> Vec<bdownloader.downloads.Package> needs { bdownloader.services.Downloads } fails { http.Answered } {
+    bdownloader.services.Downloads.list() catch { e => fail bdownloader.handlers.answered(e) }
+}
+
+/// Returns only what was added.
+pub fn store(input: NewLinks) -> Vec<bdownloader.downloads.Package>
+    needs { bdownloader.services.Downloads } fails { http.Answered } {
+    let ids = bdownloader.services.Downloads.add(input.links, input.start) catch { e => fail bdownloader.handlers.answered(e) }
+    index()?.filter({ p => ids.contains(p.id) })
+}
+
+pub fn choose(id: i64, input: Choice) needs { bdownloader.services.Downloads } fails { http.Answered } {
+    bdownloader.services.Downloads.choose(id, input.files) catch { e => fail bdownloader.handlers.answered(e) }
+}
+
+pub fn check(id: i64) needs { bdownloader.services.Downloads } fails { http.Answered } {
+    bdownloader.services.Downloads.check(id) catch { e => fail bdownloader.handlers.answered(e) }
+}
+
+pub fn destroy(id: i64) needs { bdownloader.services.Downloads } fails { http.Answered } {
+    bdownloader.services.Downloads.remove(id) catch { e => fail bdownloader.handlers.answered(e) }
+}
+
+pub fn retry(file: i64) needs { bdownloader.services.Downloads } fails { http.Answered } {
+    bdownloader.services.Downloads.retry(file) catch { e => fail bdownloader.handlers.answered(e) }
+}

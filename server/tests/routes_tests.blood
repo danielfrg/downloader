@@ -11,22 +11,45 @@ layer TestAssets: bdownloader.inertia.Assets {
 
 layer TestStatus: bdownloader.services.Status {
     fn current() -> bdownloader.services.AppStatus {
-        bdownloader.services.AppStatus { name: "test", version: "1", message: "hi" }
+        bdownloader.services.AppStatus { name: "test", version: "1" }
     }
+}
+
+/// One package, 7.
+layer TestDownloads: bdownloader.services.Downloads {
+    fn list() -> Vec<bdownloader.downloads.Package> fails { bdownloader.downloads.Error } {
+        let file = bdownloader.downloads.File {
+            id: 3, name: "a.mkv", folder: "Show", size: 10, status: "downloading", known: false, error: "", retry_at: 0, done: 4, speed: 2,
+        }
+        [bdownloader.downloads.Package {
+            id: 7, link: "https://site.example/show", name: "Show", state: "ready", error: "", files: [file],
+        }]
+    }
+    fn choose(package: i64, _files: [i64]) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
+    fn add(links: [str], _start: bool) -> Vec<i64> fails { bdownloader.downloads.Error } {
+        for link in links { if !link.starts_with("https://site.example/") { fail .Unsupported { link: link.clone() } } }
+        [7]
+    }
+    fn check(package: i64) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
+    fn remove(package: i64) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
+    fn retry(file: i64) fails { bdownloader.downloads.Error } { if file != 3 { fail .NotFound } }
 }
 
 /// The app, with files in memory.
 bundle TestApp = {
+    bdownloader.routes.OwnPages,
     bdownloader.routes.Web.App,
     bdownloader.bootstrap.WebHandlers,
     bdownloader.bootstrap.ApiHandlers,
     bdownloader.handlers.mcp.AppTools,
     TestStatus,
+    TestDownloads,
     TestFiles,
     TestAssets,
     std.sys.MemFs,
 }
 
+const PACKAGE: str = r#"{"id":7,"link":"https://site.example/show","name":"Show","state":"ready","error":"","files":[{"id":3,"name":"a.mkv","folder":"Show","size":10,"status":"downloading","known":false,"error":"","retryAt":0,"done":4,"speed":2}]}"#
 const JSON: str = "Content-Type: application/json\r\n"
 const CALL: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#
 
@@ -38,11 +61,13 @@ test "the health check answers" {
     }
 }
 
-test "the home page is given the status" {
+test "the home page is given the status and the packages" {
     provide { TestApp } {
         let res = http.call(.Get, "/", "X-Inertia: true\r\nX-Inertia-Version: v1\r\n")
         assert res.status == 200
-        assert res.body == .Text(r#"{"component":"Downloads/Index","props":{"status":{"name":"test","version":"1","message":"hi"}},"url":"/","version":"v1"}"#)
+        let .Text(body) = res.body else { assert false; return }
+        assert body.contains(PACKAGE)
+        assert body.contains(r#""props":{"status":{"name":"test","version":"1"},"packages":["#)
     }
 }
 
@@ -51,7 +76,7 @@ test "the API gives the status as JSON" {
         let res = http.call(.Get, "/api/status")
         assert res.status == 200
         assert res.content_type == "application/json"
-        assert res.body == .Text(r#"{"name":"test","version":"1","message":"hi"}"#)
+        assert res.body == .Text(r#"{"name":"test","version":"1"}"#)
     }
 }
 
@@ -61,7 +86,7 @@ test "an agent gets the same status" {
         assert res.status == 200
         assert res.content_type == "application/json"
         let .Text(body) = res.body else { assert false; return }
-        assert body.contains(r#""structuredContent":{"name":"test","version":"1","message":"hi"}"#)
+        assert body.contains(r#""structuredContent":{"name":"test","version":"1"}"#)
         assert http.call(.Post, "/mcp", JSON, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).status == 202
         assert http.call(.Get, "/mcp").status == 405
     }
@@ -83,5 +108,55 @@ test "the frontend's files are served, and nothing outside their folder" {
         assert http.call(.Get, "/assets/app-2.js").status == 404
         assert http.call(.Get, "/assets/../secret.txt").status != 200
         assert http.call(.Get, "/assets/%2e%2e/secret.txt").status != 200
+    }
+}
+
+/// The status and body of a tool's answer.
+fn use_tool(name: str, arguments: str) -> str needs { http.App } {
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"NAME","arguments":ARGUMENTS}}"#
+    let res = http.call(.Post, "/mcp", JSON, call.replace("NAME", name).replace("ARGUMENTS", arguments))
+    if res.body is .Text(body) { body.clone() } else { "" }
+}
+
+test "links are added, checked and removed" {
+    provide { TestApp } {
+        let added = http.call(.Post, "/api/downloads", JSON, r#"{"links":["https://site.example/show"]}"#)
+        assert added.status == 200
+        assert added.body == .Text("[$PACKAGE]")
+        let wrong = http.call(.Post, "/api/downloads", JSON, r#"{"links":["https://example.com/"]}"#)
+        assert wrong.status == 422
+        let .Text(why) = wrong.body else { assert false; return }
+        assert why.contains("no site has links like this: https://example.com/")
+        assert http.call(.Post, "/api/downloads/7/choose", JSON, r#"{"files":[3]}"#).status < 300
+        assert http.call(.Post, "/api/downloads/8/choose", JSON, r#"{"files":[3]}"#).status == 404
+        assert http.call(.Post, "/api/downloads/7/check").status < 300
+        assert http.call(.Post, "/api/downloads/8/check").status == 404
+        assert http.call(.Delete, "/api/downloads/7").status < 300
+        assert http.call(.Post, "/api/files/3/retry").status < 300
+        assert http.call(.Post, "/api/files/4/retry").status == 404
+    }
+}
+
+test "an agent can do the same" {
+    provide { TestApp } {
+        assert use_tool("list_downloads", "{}").contains(PACKAGE)
+        assert use_tool("add_links", r#"{"links":["https://site.example/show"]}"#).contains(PACKAGE)
+        assert use_tool("add_links", r#"{"links":["https://example.com/"]}"#).contains(r#""isError":true"#)
+        assert use_tool("add_links", "{}").contains(r#""isError":true"#)
+        assert use_tool("choose_files", r#"{"id":7,"files":[3]}"#).contains(PACKAGE)
+        assert use_tool("choose_files", r#"{"id":7}"#).contains(r#""isError":true"#)
+        assert use_tool("check_package", r#"{"id":7}"#).contains(PACKAGE)
+        assert use_tool("remove_package", r#"{"id":8}"#).contains("it isn't on the list")
+        assert use_tool("retry_file", r#"{"id":3}"#).contains(PACKAGE)
+        assert use_tool("nothing", "{}").contains("unknown tool")
+    }
+}
+
+test "a page of another site can't change anything" {
+    provide { TestApp } {
+        let foreign = "${JSON}Host: localhost\r\nOrigin: http://example.com\r\n"
+        assert http.call(.Post, "/api/downloads", foreign, r#"{"links":[]}"#).status == 403
+        assert http.call(.Delete, "/api/downloads/7", foreign).status == 403
+        assert http.call(.Delete, "/api/downloads/7", "Host: localhost\r\nOrigin: http://localhost\r\n").status < 300
     }
 }

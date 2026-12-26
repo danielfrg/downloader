@@ -1,0 +1,177 @@
+namespace bdownloader.downloads
+
+/// A failed file is tried this often on its own, waiting longer each time.
+const MAX_ATTEMPTS: i64 = 5
+const FIRST_WAIT_MS: i64 = 15_000
+
+@derive(sql.Row)
+struct PackageRow { id: i64, link: str, name: str, state: str, error: str }
+
+@derive(sql.Row)
+struct FileRow { id: i64, package_id: i64, name: str, folder: str, size: u64, status: str, known: bool, error: str, retry_at: i64 }
+
+/// Everything on the list, newest first.
+pub fn list() -> Vec<Package> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id, link, name, state, error FROM packages ORDER BY id DESC".query_as<PackageRow>()?
+    let files = sql"""
+        SELECT id, package_id, name, folder, size, status, ${known()} AS known, error, retry_at FROM files
+        ORDER BY package_id DESC, folder, name, id
+    """.query_as<FileRow>()?
+    let packages: Vec<Package> = []
+    // Both have the same order, so each package's files are the next ones.
+    let at = 0u64
+    for row in rows {
+        let own: Vec<File> = []
+        while at < files.len() && files[at].package_id >= row.id {
+            if files[at].package_id == row.id { own.push(to_file(files[at])) }
+            at += 1
+        }
+        packages.push(Package {
+            id: row.id, link: row.link.clone(), name: row.name.clone(), state: row.state.clone(),
+            error: row.error.clone(), files: own,
+        })
+    }
+    packages
+}
+
+fn to_file(row: FileRow) -> File {
+    File {
+        id: row.id, name: row.name.clone(), folder: row.folder.clone(), size: row.size, status: row.status.clone(), known: row.known,
+        error: row.error.clone(), retry_at: row.retry_at, done: if row.status == "finished" { row.size } else { 0 }, speed: 0,
+    }
+}
+
+/// Whether a row of `files` was downloaded before, or is being downloaded with another link.
+fn known() -> sql.Query {
+    // An EXISTS with `files` in it isn't something Blood's SQLite can do in a SELECT.
+    sql.frag("""
+        files.id IN (
+            SELECT f.id FROM files AS f JOIN finished ON finished.site = f.site AND finished.remote_id = f.remote_id
+            UNION
+            SELECT f.id FROM files AS f JOIN files AS other ON other.site = f.site AND other.remote_id = f.remote_id
+            WHERE other.package_id <> f.package_id AND other.status IN ('queued', 'downloading')
+        )
+    """)
+}
+
+/// Puts a link on the list, or looks again at one that is there, and returns its id. Then someone has to
+/// choose the files, or with `start` all that weren't downloaded before are.
+pub fn add(link: str, start: bool) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"""
+        INSERT INTO packages (link, name, state, error, start, ask, attempts, retry_at)
+        VALUES ($link, '', 'listing', '', $start, 1, 0, 0)
+        ON CONFLICT (link) DO UPDATE
+        SET state = 'listing', error = '', start = excluded.start, ask = 1, attempts = 0, retry_at = 0
+        RETURNING id
+    """.returning_one<Id>()?.id
+}
+
+/// Looks for new files behind a link. Someone only has to choose when there are any. False when there is
+/// no such package.
+pub fn check(package: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"""
+        UPDATE packages SET state = 'listing', error = '', start = 0, attempts = 0, retry_at = 0,
+            ask = CASE WHEN state = 'choosing' THEN 1 ELSE 0 END
+        WHERE id = $package
+    """.exec()? > 0
+}
+
+/// Downloads the files with these ids, and none of the others in the package that didn't start yet. Files
+/// that are there already are downloaded again. False when there is no such package.
+pub fn choose(package: i64, files: [i64]) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        if tx.exec(sql"UPDATE packages SET state = 'ready' WHERE id = $package AND state IN ('choosing', 'ready')")? == 0 { return false }
+        tx.exec(sql"UPDATE files SET status = 'skipped', error = '' WHERE package_id = $package AND status IN ('offered', 'queued', 'failed')")?
+        for file in files {
+            tx.exec(sql"""
+                UPDATE files SET status = 'queued', error = '', attempts = 0, retry_at = 0
+                WHERE id = $file AND package_id = $package AND status <> 'downloading'
+            """)?
+        }
+        true
+    })?
+}
+
+/// Whether there is such a package.
+pub fn is_there(package: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM packages WHERE id = $package".scalar<i64>()? > 0
+}
+
+/// Takes a package off the list, and returns the ids of its files. What was downloaded stays, also in
+/// the memory of what was.
+pub fn remove(package: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let files = tx.query_as<Id>(sql"SELECT id FROM files WHERE package_id = $package")?
+        tx.exec(sql"DELETE FROM files WHERE package_id = $package")?
+        tx.exec(sql"DELETE FROM packages WHERE id = $package")?
+        [f.id for f in files]
+    })?
+}
+
+@derive(sql.Row, Copy)
+struct Id { id: i64 }
+
+/// A link to look at.
+@derive(sql.Row, Eq, Show)
+pub struct Unlisted { id: i64, link: str, start: bool, ask: bool, attempts: i64 }
+
+pub fn next_unlisted() -> Option<Unlisted> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql"""
+        SELECT id, link, start, ask, attempts FROM packages WHERE state = 'listing' AND retry_at <= $now
+        ORDER BY retry_at, id LIMIT 1
+    """.query_opt<Unlisted>()?
+}
+
+/// The site said what is behind a link: offers the files that weren't there the last time.
+pub fn listed(package: Unlisted, site: str, listing: bdownloader.sites.Listing) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        // It was removed while the site was asked.
+        if tx.scalar<i64>(sql"SELECT count(*) FROM packages WHERE id = ${package.id}")? == 0 { return }
+        for file in listing.files {
+            tx.exec(sql"""
+                INSERT INTO files (package_id, site, remote_id, name, folder, size, source, status, error, attempts, retry_at)
+                VALUES (${package.id}, $site, ${file.id}, ${file.name}, ${file.folder}, ${file.size}, ${file.source}, 'offered', '', 0, 0)
+                ON CONFLICT (package_id, site, remote_id) DO UPDATE
+                SET name = excluded.name, folder = excluded.folder, size = excluded.size, source = excluded.source
+            """)?
+        }
+        if package.start {
+            tx.exec(sql"""
+                UPDATE files SET status = CASE WHEN ${known()} THEN 'skipped' ELSE 'queued' END, error = '', attempts = 0, retry_at = 0
+                WHERE package_id = ${package.id} AND status IN ('offered', 'failed')
+            """)?
+        }
+        let new = tx.scalar<i64>(sql"SELECT count(*) FROM files WHERE package_id = ${package.id} AND status = 'offered'")?
+        let state = if !package.start && (package.ask || new > 0) { "choosing" } else { "ready" }
+        tx.exec(sql"UPDATE packages SET state = $state, name = ${listing.name}, error = '' WHERE id = ${package.id}")?
+        ()
+    })?
+}
+
+/// The site didn't say what is behind a link.
+pub fn not_listed(package: Unlisted, error: bdownloader.sites.Error) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let next = after(error, package.attempts)
+    let state = if next.is_over { "failed" } else { "listing" }
+    let retry_at = now_ms() + next.wait_ms
+    let _ = sql"""
+        UPDATE packages SET state = $state, error = ${next.message}, attempts = ${next.attempts}, retry_at = $retry_at
+        WHERE id = ${package.id} AND state = 'listing'
+    """.exec()?
+}
+
+/// What happens after something went wrong.
+struct Next { is_over: bool, message: str, attempts: i64, wait_ms: i64 }
+
+fn after(error: bdownloader.sites.Error, attempts: i64) -> Next {
+    match error {
+        .Broken { message } => Next { is_over: true, message: message.clone(), attempts, wait_ms: 0 },
+        .Failed { message } => Next {
+            is_over: attempts + 1 >= MAX_ATTEMPTS, message: message.clone(), attempts: attempts + 1,
+            wait_ms: FIRST_WAIT_MS << std.num.min(attempts, 10),
+        },
+        // Waiting isn't failing, so it can go on for as long as the site wants.
+        .Wait { message, seconds } => Next { is_over: false, message: message.clone(), attempts, wait_ms: seconds.to_i64() * 1000 },
+        .Stopped => Next { is_over: false, message: "", attempts, wait_ms: 0 },
+    }
+}

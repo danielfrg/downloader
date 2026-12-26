@@ -4,14 +4,12 @@ const VERSION: str = "0.1.0"
 
 /// What is running.
 @derive(std.Json, Eq, Show)
-pub struct AppStatus { name: str, version: str, message: str }
+pub struct AppStatus { name: str, version: str }
 
 pub service Status {
     fn current() -> AppStatus
 }
 
 pub layer Status.Live: Status {
-    fn current() -> AppStatus {
-        AppStatus { name: "bdownloader", version: VERSION, message: "Hello from Blood" }
-    }
+    fn current() -> AppStatus { AppStatus { name: "bdownloader", version: VERSION } }
 }

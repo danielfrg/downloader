@@ -20,11 +20,15 @@ pub struct Tool {
 @derive(Eq, Show)
 pub struct UnknownTool { name: str }
 
+/// The tool was used the right way, or not, but it didn't work out. The agent gets to read why.
+@derive(Eq, Show)
+pub struct ToolFailed { message: str }
+
 pub service Tools {
     fn server() -> ServerInfo
     fn list() -> Vec<Tool>
     /// Takes and returns a JSON object.
-    fn call(name: str, arguments: str) -> str fails { UnknownTool }
+    fn call(name: str, arguments: str) -> str fails { UnknownTool, ToolFailed }
 }
 
 @derive(std.Json)
@@ -58,6 +62,10 @@ struct Content { @std.Json(rename: "type") kind: str, text: str }
 @std.Json(rename_all: "camelCase")
 struct Called { content: Vec<Content>, @std.Json(raw: true) structured_content: str }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Failed { content: Vec<Content>, is_error: bool }
+
 /// The answer to a message, as JSON. `.None` when it doesn't get one, like a notification.
 pub fn answer(input: [u8]) -> Option<str> needs { Tools } {
     let parsed = jsonrpc.parse_message_bytes(input) catch {
@@ -87,7 +95,8 @@ fn result(req: jsonrpc.Request) -> str needs { Tools } fails { jsonrpc.RpcError 
             let params = req.decode_params<CallParams>()?
             let arguments = if params.arguments is .Some(sent) { std.json.encode(sent) } else { "{}" }
             let output = Tools.call(params.name, arguments) catch {
-                UnknownTool { name } => fail jsonrpc.RpcError.invalid_params("unknown tool: $name")
+                UnknownTool { name } => fail jsonrpc.RpcError.invalid_params("unknown tool: $name"),
+                ToolFailed { message } => return success(req.id, Failed { content: [Content { kind: "text", text: message.clone() }], is_error: true }),
             }
             success(req.id, Called { content: [Content { kind: "text", text: output.clone() }], structured_content: output })
         }

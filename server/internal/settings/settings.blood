@@ -12,6 +12,10 @@ pub struct Settings {
     web: str,
     /// `BDOWNLOADER_VITE`: the address of Vite's dev server, to use it instead of the built frontend.
     vite: Option<str>,
+    /// `BDOWNLOADER_DIR`: where the files go.
+    dir: str,
+    /// `BDOWNLOADER_DATABASE`: the file that remembers what was added and downloaded.
+    database: str,
 }
 
 /// Something is set to a value that can't be used.
@@ -24,6 +28,8 @@ pub fn load() -> Settings needs { std.sys.Env } fails { Invalid } {
         port: load_port()?,
         web: std.sys.Env.var("BDOWNLOADER_WEB") ?? "../web/dist",
         vite: std.sys.Env.var("BDOWNLOADER_VITE"),
+        dir: std.sys.Env.var("BDOWNLOADER_DIR") ?? "../data/downloads",
+        database: std.sys.Env.var("BDOWNLOADER_DATABASE") ?? "../data/bdownloader.db",
     }
 }
 

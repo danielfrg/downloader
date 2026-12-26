@@ -1,0 +1,71 @@
+namespace bdownloader.mega
+
+/// A link to something on Mega.
+@derive(Eq, Show)
+struct Link {
+    /// The file or folder that is shared.
+    id: str,
+    key: str,
+    is_folder: bool,
+    /// Only this folder or file in it.
+    inside: Option<str>,
+}
+
+/// Reads links like these, the old ones too:
+///
+/// - `https://mega.nz/file/ID#KEY`, `https://mega.nz/#!ID!KEY`
+/// - `https://mega.nz/folder/ID#KEY`, `https://mega.nz/#F!ID!KEY`, and with `/folder/ID` or `/file/ID` at
+///   the end for something in it
+fn Link.parse(text: str) -> Option<Link> {
+    let rest = text.trim()
+    for start in ["https://", "http://", "www."] {
+        if rest.starts_with(start) { rest = rest[start.len()..rest.len()].clone() }
+    }
+    let path = ""
+    for host in ["mega.nz/", "mega.co.nz/", "mega.io/"] {
+        if rest.starts_with(host) { path = rest[host.len()..rest.len()].clone() }
+    }
+    if path.is_empty() { return .None }
+
+    if path.starts_with("#!") || path.starts_with("#F!") {
+        let parts = path.split("!")
+        if parts.len() < 3 { return .None }
+        let is_folder = parts[0] == "#F"
+        let inside: Option<str> = if is_folder && parts.len() > 3 { .Some(parts[3].clone()) } else { .None }
+        return checked(Link { id: parts[1].clone(), key: parts[2].clone(), is_folder, inside })
+    }
+
+    let halves = path.split("#")
+    if halves.len() != 2 { return .None }
+    let before = halves[0].split("/")
+    let after = halves[1].split("/")
+    if before.len() < 2 { return .None }
+    let is_folder = before[0] == "folder"
+    if !is_folder && before[0] != "file" { return .None }
+    let inside: Option<str> = if is_folder && after.len() >= 3 { .Some(after[2].clone()) } else { .None }
+    checked(Link { id: before[1].clone(), key: after[0].clone(), is_folder, inside })
+}
+
+/// The link, when its parts can be what they have to be. They become part of URLs and JSON.
+fn checked(link: Link) -> Option<Link> {
+    if !is_code(link.id) || !is_code(link.key) { return .None }
+    if link.inside is .Some(inside) && !is_code(inside) { return .None }
+    .Some(link.clone())
+}
+
+fn is_code(text: str) -> bool {
+    if text.is_empty() { return false }
+    for c in text.chars() {
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !good { return false }
+    }
+    true
+}
+
+/// A link the way we write it, so the same thing always has the same link. `.None` when it isn't one.
+pub fn clean(text: str) -> Option<str> {
+    let link = Link.parse(text) ?? return .None
+    let kind = if link.is_folder { "folder" } else { "file" }
+    let inside = if link.inside is .Some(id) { "/folder/$id" } else { "" }
+    .Some("https://mega.nz/$kind/${link.id}#${link.key}$inside")
+}

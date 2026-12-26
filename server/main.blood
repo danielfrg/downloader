@@ -1,14 +1,17 @@
 namespace bdownloader
 
 /// Starts the app. Everything it is made of is put together in `bootstrap/`.
-pub fn main() fails { std.sys.IoError, http.RouteConflict, bdownloader.settings.Invalid, bdownloader.inertia.NotBuilt } {
-    provide { std.sys.Host } {
+pub fn main()
+    fails { std.sys.IoError, http.RouteConflict, bdownloader.settings.Invalid, bdownloader.inertia.NotBuilt, sql.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let settings = bdownloader.settings.load()?
         let frontend = bdownloader.bootstrap.frontend(settings)?
         provide {
             bdownloader.bootstrap.App,
             bdownloader.services.WebFiles.In(settings.web),
+            bdownloader.services.Downloads.Live(settings.dir),
             bdownloader.inertia.Assets.Of(frontend),
+            sql.sqlite.Open(settings.database, .{}),
         } {
             bdownloader.bootstrap.run(settings)?
         }

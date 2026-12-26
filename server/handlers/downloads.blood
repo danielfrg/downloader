@@ -2,9 +2,20 @@ namespace bdownloader.handlers.downloads
 
 /// The props of `web/src/pages/Downloads/Index.svelte`.
 @derive(std.Json)
-struct Index { status: bdownloader.services.AppStatus }
+struct Index {
+    status: bdownloader.services.AppStatus,
+    packages: Vec<bdownloader.downloads.Package>,
+    /// Why there are no packages, or empty.
+    error: str,
+}
 
 /// The home page.
-pub fn index(req: http.Request) -> http.Response needs { bdownloader.services.Status, bdownloader.inertia.Assets } {
-    bdownloader.inertia.render(req, "Downloads/Index", Index { status: bdownloader.services.Status.current() })
+pub fn index(req: http.Request) -> http.Response
+    needs { bdownloader.services.Status, bdownloader.services.Downloads, bdownloader.inertia.Assets } {
+    let error = ""
+    let packages = bdownloader.services.Downloads.list() catch { e => {
+        error = bdownloader.handlers.message(e)
+        []
+    } }
+    bdownloader.inertia.render(req, "Downloads/Index", Index { status: bdownloader.services.Status.current(), packages, error })
 }

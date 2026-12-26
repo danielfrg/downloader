@@ -1,4 +1,31 @@
 // Mirrors the Blood structs that pages are given.
 
 /** `server/services/status.blood` */
-export type AppStatus = { name: string; version: string; message: string };
+export type AppStatus = { name: string; version: string };
+
+/** `server/internal/downloads/downloads.blood` */
+export type Package = {
+  id: number;
+  link: string;
+  /** Empty until the site said what is behind the link. */
+  name: string;
+  state: "listing" | "choosing" | "ready" | "failed";
+  error: string;
+  files: File[];
+};
+
+export type File = {
+  id: number;
+  name: string;
+  folder: string;
+  size: number;
+  status: "offered" | "skipped" | "queued" | "downloading" | "finished" | "failed";
+  /** Downloaded before, or being downloaded with another link. */
+  known: boolean;
+  error: string;
+  /** Milliseconds since 1970. */
+  retryAt: number;
+  done: number;
+  /** Bytes in a second. */
+  speed: number;
+};

@@ -1,10 +1,35 @@
 namespace bdownloader.routes
 
-/// The JSON API, under `/api`, for scripts and other clients. This is also its contract: what each
-/// route takes and returns.
+/// The JSON API, under `/api`, for the web client, scripts and other clients. This is also its contract:
+/// what each route takes and returns.
 @derive(http.Api)
 pub service Api {
     /// What is running.
     @http.get(path: "/status")
     fn status() -> bdownloader.services.AppStatus
+
+    /// Everything that was added, newest first.
+    @http.get(path: "/downloads")
+    fn downloads() -> Vec<bdownloader.downloads.Package> fails { http.Answered }
+
+    /// Adds links, or looks again at the ones that are there, and returns those. Once a package's state is
+    /// `choosing`, `choose` says which of its files to download.
+    @http.post(path: "/downloads")
+    fn add(input: bdownloader.handlers.api.downloads.NewLinks) -> Vec<bdownloader.downloads.Package> fails { http.Answered }
+
+    /// Downloads these files, and not the others.
+    @http.post(path: "/downloads/{id}/choose")
+    fn choose(id: i64, input: bdownloader.handlers.api.downloads.Choice) -> () fails { http.Answered }
+
+    /// Looks for new files, to choose from.
+    @http.post(path: "/downloads/{id}/check")
+    fn check(id: i64) -> () fails { http.Answered }
+
+    /// Takes a package off the list. What was downloaded stays.
+    @http.delete(path: "/downloads/{id}")
+    fn remove(id: i64) -> () fails { http.Answered }
+
+    /// Downloads a file now, or again.
+    @http.post(path: "/files/{id}/retry")
+    fn retry(id: i64) -> () fails { http.Answered }
 }

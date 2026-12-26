@@ -1,0 +1,63 @@
+namespace bdownloader.downloads
+
+/// Most file systems allow 255 bytes. This leaves some for a number.
+const MAX_NAME: u64 = 240
+
+/// Where a file is until it is complete.
+pub fn part_path(dir: str, file: i64) -> str { "$dir/.incomplete/$file.part" }
+
+/// Moves a complete file to its place in `dir`, and returns where that is. Never over another file:
+/// that gives `name (1).mkv`.
+pub fn put(part: str, dir: str, folder: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let place = dir.clone()
+    for step in folder.split("/") {
+        if !step.is_empty() { place = "$place/${safe_name(step)}" }
+    }
+    std.sys.Fs.make_dir_all(place)?
+    let (stem, extension) = split_name(safe_name(name))
+    let path = "$place/$stem$extension"
+    let count = 0u64
+    loop {
+        // Creating it first reserves the name, also from the other workers.
+        try {
+            std.sys.Fs.close_quiet(std.sys.Fs.open(path, .CreateNew)?)
+            break
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                count += 1
+                path = "$place/$stem ($count)$extension"
+            }
+            _ => ?,
+        }
+    }
+    std.sys.Fs.rename(part, path)?
+    path
+}
+
+/// A name from a site as the name of a file or folder here. It can't lead anywhere else.
+fn safe_name(name: str) -> str {
+    let safe = ""
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c < ' ' || c == '\u{7f}' { safe.push("_") } else { safe.push_char(c) }
+    }
+    safe = safe.trim()
+    if safe.is_empty() || safe == "." || safe == ".." { return "_" }
+    if safe.len() <= MAX_NAME { return safe }
+    let (stem, extension) = split_name(safe)
+    let short = ""
+    for c in stem.chars() {
+        if short.len() + 4 + extension.len() > MAX_NAME { break }
+        short.push_char(c)
+    }
+    "$short$extension"
+}
+
+/// `movie.mkv` as `movie` and `.mkv`.
+fn split_name(name: str) -> (str, str) {
+    let parts = name.split(".")
+    if parts.len() < 2 { return (name.clone(), "") }
+    let extension = ".${parts[parts.len() - 1]}"
+    // Something long after a dot isn't an extension, and `.name` is all name.
+    if extension.len() > 12 || extension.len() == name.len() { return (name.clone(), "") }
+    (name.strip_suffix(extension) ?? name.clone(), extension)
+}

@@ -1,0 +1,60 @@
+namespace bdownloader.services
+
+/// A new speed counts this much after a second, so the number doesn't jump around.
+const SAMPLE_NS: u64 = 1_000_000_000
+
+/// How far a download is.
+@derive(Copy, Eq, Show)
+pub struct Running { file: i64, done: u64, speed: u64 }
+
+/// What is being downloaded right now. Only in memory: it changes too often for the database.
+pub shareable service Progress {
+    fn start(file: i64)
+    /// Tells how many bytes are there. False when the file isn't wanted anymore.
+    fn report(file: i64, done: u64) -> bool
+    fn end(file: i64)
+    /// Has whoever downloads the file stop.
+    fn stop(file: i64)
+    fn list() -> Vec<Running>
+}
+
+@derive(Copy)
+struct Entry { file: i64, done: u64, speed: u64, is_stopped: bool, sampled_at: u64, sampled: u64 }
+
+pub layer Progress.InMemory: Progress needs { std.sys.Clock } {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<Entry>>> = std.sync.Shared.new_mutex<Vec<Entry>>([])
+
+    fn start(file: i64) {
+        let entry = Entry { file, done: 0, speed: 0, is_stopped: false, sampled_at: std.sys.Clock.now(), sampled: 0 }
+        std.sync.Shared.with_mutex(entries, { mut all => {
+            all.retain({ e => e.file != file })
+            all.push(entry)
+        } })
+    }
+    fn report(file: i64, done: u64) -> bool {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(entries, { mut all => {
+            let i = all.find_index({ e => e.file == file }) ?? return false
+            // What was there from an earlier try didn't arrive now.
+            if all[i].done == 0 || done < all[i].sampled { all[i].sampled = done }
+            all[i].done = done
+            let passed = now - all[i].sampled_at
+            if passed >= SAMPLE_NS {
+                let speed = (done - all[i].sampled) * 1000 / (passed / 1_000_000)
+                all[i].speed = if all[i].speed == 0 { speed } else { (all[i].speed + speed) / 2 }
+                all[i].sampled_at = now
+                all[i].sampled = done
+            }
+            !all[i].is_stopped
+        } })
+    }
+    fn end(file: i64) { std.sync.Shared.with_mutex(entries, { mut all => all.retain({ e => e.file != file }) }) }
+    fn stop(file: i64) {
+        std.sync.Shared.with_mutex(entries, { mut all =>
+            for i in 0..all.len() { if all[i].file == file { all[i].is_stopped = true } }
+        })
+    }
+    fn list() -> Vec<Running> {
+        std.sync.Shared.with_mutex(entries, { mut all => [Running { file: e.file, done: e.done, speed: e.speed } for e in all] })
+    }
+}

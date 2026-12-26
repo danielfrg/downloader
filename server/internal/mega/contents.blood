@@ -1,0 +1,102 @@
+namespace bdownloader.mega
+
+/// What a file is encrypted and checked with: the 32 bytes at the end of its link, taken apart.
+@derive(Copy, Eq, Show)
+struct FileKey { aes: Block, nonce_a: u32, nonce_b: u32, check_a: u32, check_b: u32 }
+
+fn FileKey.from_bytes(bytes: [u8]) -> FileKey fails { bdownloader.sites.Error } {
+    if bytes.len() != 32 { fail .Broken { message: "the key in the link isn't complete" } }
+    let (x, y) = (Block.load(bytes, 0), Block.load(bytes, 16))
+    FileKey { aes: x.xor(y), nonce_a: y.a, nonce_b: y.b, check_a: y.c, check_b: y.d }
+}
+
+/// Decrypts a file from its start to its end, in pieces of any size, and finds out whether it is right.
+///
+/// Mega's checksum is made of parts: 128 KB of the file, then 256 KB, and so on up to 1 MB, which all the
+/// others have.
+pub struct Contents {
+    priv aes: Aes,
+    priv key: FileKey,
+    /// How many bytes went through.
+    priv at: u64,
+    /// The key stream for the block `at` is in.
+    priv stream: [u8; 16],
+    /// The block being filled, for the checksum.
+    priv plain: [u8; 16],
+    /// The checksum of this part, and of all before it.
+    priv part: Block,
+    priv whole: Block,
+    priv part_end: u64,
+    priv part_size: u64,
+}
+
+const PART: u64 = 131_072
+const MAX_PART: u64 = 1_048_576
+
+fn Contents.new(key: FileKey) -> Contents {
+    Contents {
+        aes: Aes.new(key.aes), key, at: 0, stream: [0u8; 16], plain: [0u8; 16],
+        part: key.part_start(), whole: ZERO, part_end: PART, part_size: PART,
+    }
+}
+
+fn FileKey.part_start(key: FileKey) -> Block {
+    Block { a: key.nonce_a, b: key.nonce_b, c: key.nonce_a, d: key.nonce_b }
+}
+
+fn Contents.stream_block(c: Contents) -> Block {
+    let n = c.at / 16
+    c.aes.encrypt(Block { a: c.key.nonce_a, b: c.key.nonce_b, c: (n >> 32).to_u32(), d: (n & 4_294_967_295).to_u32() })
+}
+
+/// Decrypts the next bytes of the file, in place.
+pub fn Contents.decrypt(mut c: Contents, mut bytes: [u8]) { c.pass(mut bytes, true) }
+
+/// Takes the next bytes of the file, which are decrypted already, like from an earlier try.
+pub fn Contents.skip(mut c: Contents, mut bytes: [u8]) { c.pass(mut bytes, false) }
+
+fn Contents.pass(mut c: Contents, mut bytes: [u8], is_encrypted: bool) {
+    let i = 0u64
+    while i < bytes.len() {
+        let within = c.at % 16
+        if within == 0 && bytes.len() - i >= 16 {
+            // Nearly always: a whole block.
+            let block = Block.load(bytes, i)
+            if is_encrypted {
+                block = block.xor(c.stream_block())
+                block.store(mut bytes, i)
+            }
+            c.part = c.aes.encrypt(c.part.xor(block))
+            c.at += 16
+            i += 16
+        } else {
+            // Also for when only the start of a block is there.
+            if within == 0 { c.stream_block().store(mut c.stream, 0) }
+            if is_encrypted { bytes[i] = bytes[i] ^ c.stream[within] }
+            c.plain[within] = bytes[i]
+            c.at += 1
+            i += 1
+            if c.at % 16 == 0 { c.end_block() }
+        }
+        if c.at == c.part_end { c.end_part() }
+    }
+}
+
+fn Contents.end_block(mut c: Contents) {
+    c.part = c.aes.encrypt(c.part.xor(Block.load(c.plain, 0)))
+    c.plain = [0u8; 16]
+}
+
+fn Contents.end_part(mut c: Contents) {
+    c.whole = c.aes.encrypt(c.whole.xor(c.part))
+    c.part = c.key.part_start()
+    c.part_size = std.num.min(c.part_size + PART, MAX_PART)
+    c.part_end += c.part_size
+}
+
+/// Whether what went through is the whole file, unchanged. Only once, at the end.
+pub fn Contents.is_right(mut c: Contents) -> bool {
+    if c.at % 16 != 0 { c.end_block() }
+    if c.at > c.part_end - c.part_size { c.end_part() }
+    c.whole.a ^ c.whole.b == c.key.check_a && c.whole.c ^ c.whole.d == c.key.check_b
+}

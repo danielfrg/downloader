@@ -1,0 +1,52 @@
+/// What every site has in common. A site turns a link into files, and downloads each of them.
+namespace bdownloader.sites
+
+/// A file on a site.
+@derive(Eq, Show)
+pub struct RemoteFile {
+    /// What the site calls it. Stays the same when it is renamed or moved, so a file that was downloaded
+    /// already is recognized.
+    id: str,
+    name: str,
+    /// The folders it is in, like `Show/Season 1`, or empty when the link is to the file itself.
+    folder: str,
+    size: u64,
+    /// What the site needs to download it. Only the site knows what is in it.
+    source: str,
+}
+
+/// What is behind a link.
+@derive(Eq, Show)
+pub struct Listing { name: str, files: Vec<RemoteFile> }
+
+/// Why something can't be listed or downloaded.
+@derive(Eq, Show)
+pub enum Error {
+    /// Trying again won't help.
+    Broken { message: str },
+    /// Something went wrong that can go away on its own.
+    Failed { message: str },
+    /// The site wants us to wait. That isn't a failure, however often it happens.
+    Wait { message: str, seconds: u64 },
+    /// It was removed in the meantime.
+    Stopped,
+}
+
+/// What a connection that didn't work means.
+pub fn broken_off(error: http.RequestError) -> Error {
+    // The app stops.
+    if error is .Cancelled { return .Stopped }
+    .Failed { message: describe(error) }
+}
+
+/// What went wrong with a connection, in a few words.
+fn describe(error: http.RequestError) -> str {
+    match error {
+        .Dns { host, .. } => "can't find $host",
+        .Connect { detail } => "can't connect: $detail",
+        .Tls { detail, .. } => "no secure connection: $detail",
+        .Timeout { .. } => "it took too long",
+        .Transport { detail } | .BodyRead { detail } => "the connection broke: $detail",
+        _ => "the request didn't work",
+    }
+}

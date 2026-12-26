@@ -1,0 +1,78 @@
+namespace bdownloader.mega
+
+/// Where a file is right now.
+struct Place { url: str, size: u64, key: FileKey }
+
+fn locate(source: str) -> Place needs { Api } fails { bdownloader.sites.Error } {
+    let source = std.json.decode<Source>(source) ?? fail .Broken { message: "what is saved about this file can't be read" }
+    let key = FileKey.from_bytes(decode(source.key)?)?
+    let which = if source.folder.is_empty() { "p" } else { "n" }
+    let answer = ask(source.folder, "{\"a\":\"g\",\"g\":1,\"ssl\":2,\"$which\":\"${source.id}\"}")?
+    if number(answer, "tl") is .Some(seconds) && seconds > 0 {
+        fail .Wait { message: "the limit for free downloads is reached", seconds: seconds.to_u64() }
+    }
+    let url = text(answer, "g")
+    if url.is_empty() { fail .Failed { message: "Mega didn't say where the file is" } }
+    Place { url, size: size_of(answer), key }
+}
+
+/// Downloads a file to `path`, and goes on where an earlier try stopped. What is written is decrypted
+/// already. `on_progress` gets how many bytes are there, and returns whether to go on.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool)
+    needs { Api, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { bdownloader.sites.Error } {
+    let place = locate(source)?
+    let contents = Contents.new(place.key)
+    try {
+        let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move file)
+        let have = std.sys.Fs.size(file)?
+        if have > place.size {
+            std.sys.Fs.truncate(file, 0)?
+            have = 0
+        }
+        // The checksum is for the whole file, so what is there goes through it again.
+        let buffer = std.bytes.Bytes.with_capacity(MAX_PART)
+        while contents.at < have {
+            buffer.clear()
+            if std.sys.Fs.read_at(file, contents.at, MAX_PART, mut buffer)? == 0 { break }
+            contents.skip(mut buffer.slice_mut(0, buffer.len()))
+            if !on_progress(contents.at) { fail .Stopped }
+        }
+
+        if contents.at < place.size {
+            let request = http.ClientRequest.get("${place.url}/${contents.at}-${place.size - 1}")
+                // A big file takes as long as it takes, but not without anything arriving.
+                .with_timeout(http.ClientTimeout { total_ms: 0, ..http.ClientTimeout.default() })
+            let stream = http.HttpStream.open(request, http.StreamConfig { read_chunk_bytes: 262_144 })?
+            defer http.HttpStream.close(move stream)
+            match stream.status() {
+                200 | 206 => {}
+                509 => fail .Wait { message: "the limit for free downloads is reached", seconds: WAIT_SECONDS },
+                status => fail .Failed { message: "Mega answered with status $status" },
+            }
+            while stream.next_chunk()? is .Some(chunk) {
+                if contents.at + chunk.len() > place.size { fail .Failed { message: "Mega sent more than the file" } }
+                let at = contents.at
+                contents.decrypt(mut chunk)
+                let written = 0u64
+                while written < chunk.len() {
+                    written += std.sys.Fs.write_at(file, at + written, chunk[written..chunk.len()])?
+                }
+                if !on_progress(contents.at) { fail .Stopped }
+            }
+        }
+        if contents.at < place.size { fail .Failed { message: "the connection ended too early" } }
+        if place.size > 0 && !contents.is_right() {
+            // Nobody knows which part is wrong, so all of it goes.
+            std.sys.Fs.truncate(file, 0)?
+            fail .Failed { message: "the file arrived damaged" }
+        }
+        std.sys.Fs.sync(file, .Stable)?
+    } catch {
+        http.ClientError.Request { kind, .. } => fail bdownloader.sites.broken_off(kind),
+        http.ClientError.Response { status, .. } => fail .Failed { message: "the answer couldn\'t be read (status $status)" },
+        std.sys.IoError { kind, .. } => fail .Failed { message: "can't write the file: ${std.text.show(kind)}" },
+        _ => ?,
+    }
+}

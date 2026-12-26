@@ -3,11 +3,13 @@
 ## Steps
 
 1. [x] Hello world: the structure, a page, the JSON API and MCP.
-2. [ ] Adding a link, and a list of downloads that is kept in SQLite.
-3. [ ] Mega: files and folders.
-4. [ ] Only downloading what is new, see below.
-5. [ ] A queue: how many at once, pausing, going on after a restart, retries.
-6. [ ] More sites, and plain HTTP links.
+2. [x] Adding a link, and a list of downloads that is kept in SQLite.
+3. [x] Mega: files and folders.
+4. [x] Only downloading what is new, see below.
+5. [ ] The queue. Done: two at once, going on after a restart, retries, waiting for Mega's limit. Missing:
+   pausing, changing how many at once, an order, a speed limit.
+6. [x] Choosing files before anything is downloaded, and a UI in the spirit of qBittorrent.
+7. [ ] More sites, and plain HTTP links.
 
 ## Only downloading what is new
 
@@ -16,9 +18,9 @@ Adding a folder again downloads only the files that weren't there before.
 - A site gives each file an identity that doesn't depend on its name: for Mega, the file's handle in the
   shared folder. Every finished file is kept with its site and identity, for good, also when the
   download is removed from the list or the file is moved away.
-- Adding a link lists the folder, compares, and queues only what isn't known. The answer says how many
-  files are new and how many were skipped, in the UI, the API and MCP.
-- Downloading a file again is possible, by asking for it.
+- Adding a link lists the folder and compares. Someone chooses the files, and only what isn't known is
+  chosen already. The API and MCP can also start everything new without asking.
+- Downloading a file again is possible, by choosing it.
 
 How the others do it:
 
@@ -40,7 +42,9 @@ What Mega needs, from how pyLoad does it (`MegaCoNz.py`, `MegaCoNzFolder.py`):
   folder, CBC for names and the checksum, CTR for the contents.
 - Folders in folders, a limit on how much can be downloaded for free, and sometimes a proof of work
 
-## Open questions
+## Known limits
 
-- Blood's own TLS is unaudited, and Blood says not to use it in production. Use it for downloads, or run
-  `curl`?
+- A file has another handle in a folder than in a link to only that file, so adding both downloads it twice.
+- Mega's proof of work isn't supported: it says so and tries again later.
+- Blood's own TLS is unaudited. It is used on purpose. Mega's contents have their own encryption and
+  checksum, which are checked as well.

@@ -1,0 +1,24 @@
+namespace bdownloader.services
+
+/// The sites we can download from. So far that is only Mega.
+pub service Sites {
+    /// The link the way we write it, or `.None` when no site has links like it. The same thing always
+    /// gives the same link.
+    fn clean(link: str) -> Option<str>
+    /// The site a clean link is of.
+    fn site(link: str) -> str
+    fn list(link: str) -> bdownloader.sites.Listing fails { bdownloader.sites.Error }
+    /// Downloads a file of `site` to `path`, going on where an earlier try stopped, and tells
+    /// `Progress` about it.
+    fn fetch(site: str, source: str, path: str, file: i64) fails { bdownloader.sites.Error }
+}
+
+pub layer Sites.Live: Sites
+    needs { bdownloader.mega.Api, Progress, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    fn clean(link: str) -> Option<str> { bdownloader.mega.clean(link) }
+    fn site(_link: str) -> str { "mega" }
+    fn list(link: str) -> bdownloader.sites.Listing fails { bdownloader.sites.Error } { bdownloader.mega.list(link)? }
+    fn fetch(_site: str, source: str, path: str, file: i64) fails { bdownloader.sites.Error } {
+        bdownloader.mega.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+    }
+}

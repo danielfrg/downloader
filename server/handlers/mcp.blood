@@ -2,8 +2,6 @@ namespace bdownloader.handlers.mcp
 
 /// Answers one MCP message.
 pub fn store(req: http.Request) -> http.Response needs { bdownloader.mcp.Tools } {
-    // There is no login, so a page of another site must not get to use the tools.
-    if !is_own_origin(req) { return http.Response.text(403, "MCP origin is not allowed") }
     let kind = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
     if kind.split(";")[0].trim() != "application/json" {
         return http.Response.text(415, "Content-Type must be application/json")
@@ -15,30 +13,81 @@ pub fn store(req: http.Request) -> http.Response needs { bdownloader.mcp.Tools }
     }
 }
 
-/// Whether the request comes from a page of this app, or from no page at all.
-fn is_own_origin(req: http.Request) -> bool {
-    let .Some(origin) = req.header("Origin") else { return true }
-    let host = req.header("Host") ?? return false
-    origin == "http://$host" || origin == "https://$host"
-}
+@derive(std.Json)
+struct Packages { packages: Vec<bdownloader.downloads.Package> }
+
+@derive(std.Json, Copy)
+struct ById { id: i64 }
+
+@derive(std.Json)
+struct Chosen { id: i64, files: Vec<i64> }
+
+const NOTHING: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
+const BY_ID: str = r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}"#
 
 /// What agents can do: the same as the API, with the same services.
-pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status } {
+pub layer AppTools: bdownloader.mcp.Tools needs { bdownloader.services.Status, bdownloader.services.Downloads } {
     fn server() -> bdownloader.mcp.ServerInfo {
         let status = bdownloader.services.Status.current()
         bdownloader.mcp.ServerInfo { name: status.name.clone(), version: status.version.clone() }
     }
     fn list() -> Vec<bdownloader.mcp.Tool> {
-        [bdownloader.mcp.Tool {
-            name: "get_status",
-            description: "Get the name and version of the running download manager.",
-            input_schema: r#"{"type":"object","properties":{},"additionalProperties":false}"#,
-        }]
+        [
+            bdownloader.mcp.Tool {
+                name: "get_status", description: "Get the name and version of the running download manager.", input_schema: NOTHING,
+            },
+            bdownloader.mcp.Tool {
+                name: "list_downloads",
+                description: "List the packages (added links) with their files, status, size, bytes done and speed in bytes per second.",
+                input_schema: NOTHING,
+            },
+            bdownloader.mcp.Tool {
+                name: "add_links",
+                description: "Add links to Mega files or folders. Listing them takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing.",
+                input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
+            },
+            bdownloader.mcp.Tool {
+                name: "choose_files",
+                description: "Download the files with these ids of a package, and not its other files. `known` files were downloaded before.",
+                input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"files":{"type":"array","items":{"type":"integer"}}},"required":["id","files"],"additionalProperties":false}"#,
+            },
+            bdownloader.mcp.Tool { name: "check_package", description: "Look for new files behind a package's link, to choose from with choose_files.", input_schema: BY_ID },
+            bdownloader.mcp.Tool { name: "remove_package", description: "Take a package off the list and stop its downloads. Downloaded files are kept.", input_schema: BY_ID },
+            bdownloader.mcp.Tool { name: "retry_file", description: "Download a file now, also when it failed or was downloaded already.", input_schema: BY_ID },
+        ]
     }
-    fn call(name: str, _arguments: str) -> str fails { bdownloader.mcp.UnknownTool } {
-        match name {
-            "get_status" => std.json.encode(bdownloader.services.Status.current()),
-            _ => fail bdownloader.mcp.UnknownTool { name: name.clone() },
+    fn call(name: str, arguments: str) -> str fails { bdownloader.mcp.UnknownTool, bdownloader.mcp.ToolFailed } {
+        try {
+            match name {
+                "get_status" => return std.json.encode(bdownloader.services.Status.current()),
+                "list_downloads" => {}
+                "add_links" => {
+                    let input = std.json.decode<bdownloader.handlers.api.downloads.NewLinks>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "links must be a list of links" }
+                    bdownloader.services.Downloads.add(input.links, input.start)?; ()
+                }
+                "choose_files" => {
+                    let input = std.json.decode<Chosen>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "id must be a number and files a list of numbers" }
+                    bdownloader.services.Downloads.choose(input.id, input.files)?
+                }
+                "check_package" => bdownloader.services.Downloads.check(id_in(arguments)?)?,
+                "remove_package" => bdownloader.services.Downloads.remove(id_in(arguments)?)?,
+                "retry_file" => bdownloader.services.Downloads.retry(id_in(arguments)?)?,
+                _ => fail bdownloader.mcp.UnknownTool { name: name.clone() },
+            }
+            std.json.encode(Packages { packages: bdownloader.services.Downloads.list()? })
+        } catch {
+            bdownloader.downloads.Error.NotFound => fail failed(.NotFound),
+            bdownloader.downloads.Error.Unsupported { link } => fail failed(.Unsupported { link: link.clone() }),
+            bdownloader.downloads.Error.Storage { message } => fail failed(.Storage { message: message.clone() }),
+            _ => ?,
         }
     }
+}
+
+fn failed(error: bdownloader.downloads.Error) -> bdownloader.mcp.ToolFailed {
+    bdownloader.mcp.ToolFailed { message: bdownloader.handlers.message(error) }
+}
+
+fn id_in(arguments: str) -> i64 fails { bdownloader.mcp.ToolFailed } {
+    (std.json.decode<ById>(arguments) ?? fail bdownloader.mcp.ToolFailed { message: "id must be a number" }).id
 }

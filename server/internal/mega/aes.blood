@@ -1,0 +1,152 @@
+namespace bdownloader.mega
+
+/// AES-128 (FIPS 197), a block at a time. `std.crypto` has AES only inside GCM, which Mega doesn't use.
+///
+/// It looks things up in tables, so how long it takes can depend on the key. That is fine for keys that
+/// come in a link, but not for a server's secrets.
+struct Aes {
+    /// The key for each round, as big-endian words.
+    keys: [u32; 44],
+    sbox: [u8; 256],
+    inverse: [u8; 256],
+    /// The S-box and the mixing of a column, together.
+    mix: [u32; 256],
+}
+
+/// A block of 16 bytes, as big-endian words.
+@derive(Copy, Eq, Show)
+struct Block { a: u32, b: u32, c: u32, d: u32 }
+
+const ZERO: Block = Block { a: 0, b: 0, c: 0, d: 0 }
+
+fn Block.xor(x: Block, y: Block) -> Block { Block { a: x.a ^ y.a, b: x.b ^ y.b, c: x.c ^ y.c, d: x.d ^ y.d } }
+
+/// The 16 bytes at `at`.
+fn Block.load(bytes: [u8], at: u64) -> Block {
+    Block {
+        a: std.bytes.load_u32_be(bytes, at), b: std.bytes.load_u32_be(bytes, at + 4),
+        c: std.bytes.load_u32_be(bytes, at + 8), d: std.bytes.load_u32_be(bytes, at + 12),
+    }
+}
+
+fn Block.store(x: Block, mut bytes: [u8], at: u64) {
+    std.bytes.store_u32_be_slice(mut bytes, at, x.a)
+    std.bytes.store_u32_be_slice(mut bytes, at + 4, x.b)
+    std.bytes.store_u32_be_slice(mut bytes, at + 8, x.c)
+    std.bytes.store_u32_be_slice(mut bytes, at + 12, x.d)
+}
+
+fn Aes.new(key: Block) -> Aes {
+    let aes = Aes { keys: [0u32; 44], sbox: [0u8; 256], inverse: [0u8; 256], mix: [0u32; 256] }
+    // `p` goes through every value but 0, and `q` is always its inverse.
+    let p = 1u32
+    let q = 1u32
+    for _ in 0..255 {
+        p = p ^ double(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = (q ^ (q << 4)) & 255
+        if q & 128 != 0 { q = q ^ 9 }
+        let turned = q ^ (q << 1) ^ (q << 2) ^ (q << 3) ^ (q << 4)
+        let s = ((turned ^ (turned >> 8)) & 255) ^ 99
+        aes.sbox[p.to_u64()] = s.to_u8()
+        aes.inverse[s.to_u64()] = p.to_u8()
+    }
+    aes.sbox[0] = 99
+    aes.inverse[99] = 0
+    for i in 0..256 {
+        let s = aes.sbox[i].to_u32()
+        aes.mix[i] = (double(s) << 24) | (s << 16) | (s << 8) | (double(s) ^ s)
+    }
+
+    aes.keys[0] = key.a
+    aes.keys[1] = key.b
+    aes.keys[2] = key.c
+    aes.keys[3] = key.d
+    let round = 1u32
+    for i in 4..44 {
+        let word = aes.keys[i - 1]
+        if i % 4 == 0 {
+            word = aes.substitute(turn(word, 8)) ^ (round << 24)
+            round = double(round)
+        }
+        aes.keys[i] = aes.keys[i - 4] ^ word
+    }
+    aes
+}
+
+/// Times two, in AES's field.
+fn double(x: u32) -> u32 { ((x << 1) & 255) ^ (if x & 128 != 0 { 27 } else { 0 }) }
+
+/// Rotates to the left.
+fn turn(x: u32, bits: u32) -> u32 { (x << bits) | (x >> (32 - bits)) }
+
+/// The byte `n` of a word, from the left.
+fn byte_of(x: u32, n: u32) -> u64 { ((x >> (24 - n * 8)) & 255).to_u64() }
+
+fn Aes.substitute(aes: Aes, x: u32) -> u32 { aes.last(x, x, x, x) }
+
+/// A column of the last round, which doesn't mix.
+fn Aes.last(aes: Aes, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (aes.sbox[byte_of(a, 0)].to_u32() << 24) | (aes.sbox[byte_of(b, 1)].to_u32() << 16)
+        | (aes.sbox[byte_of(c, 2)].to_u32() << 8) | aes.sbox[byte_of(d, 3)].to_u32()
+}
+
+fn Aes.column(aes: Aes, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    aes.mix[byte_of(a, 0)] ^ turn(aes.mix[byte_of(b, 1)], 24) ^ turn(aes.mix[byte_of(c, 2)], 16)
+        ^ turn(aes.mix[byte_of(d, 3)], 8)
+}
+
+fn Aes.key(aes: Aes, round: u64) -> Block {
+    Block { a: aes.keys[round * 4], b: aes.keys[round * 4 + 1], c: aes.keys[round * 4 + 2], d: aes.keys[round * 4 + 3] }
+}
+
+fn Aes.encrypt(aes: Aes, block: Block) -> Block {
+    let x = block.xor(aes.key(0))
+    for round in 1..10 {
+        x = Block {
+            a: aes.column(x.a, x.b, x.c, x.d), b: aes.column(x.b, x.c, x.d, x.a),
+            c: aes.column(x.c, x.d, x.a, x.b), d: aes.column(x.d, x.a, x.b, x.c),
+        }.xor(aes.key(round))
+    }
+    Block {
+        a: aes.last(x.a, x.b, x.c, x.d), b: aes.last(x.b, x.c, x.d, x.a),
+        c: aes.last(x.c, x.d, x.a, x.b), d: aes.last(x.d, x.a, x.b, x.c),
+    }.xor(aes.key(10))
+}
+
+/// Only for names and keys, so it is simple instead of fast.
+fn Aes.decrypt(aes: Aes, block: Block) -> Block {
+    let x = block.xor(aes.key(10))
+    for back in 1..10 {
+        let y = aes.unshift(x).xor(aes.key(10 - back))
+        x = Block { a: unmix(y.a), b: unmix(y.b), c: unmix(y.c), d: unmix(y.d) }
+    }
+    aes.unshift(x).xor(aes.key(0))
+}
+
+fn Aes.unshift(aes: Aes, x: Block) -> Block {
+    Block {
+        a: aes.unlast(x.a, x.d, x.c, x.b), b: aes.unlast(x.b, x.a, x.d, x.c),
+        c: aes.unlast(x.c, x.b, x.a, x.d), d: aes.unlast(x.d, x.c, x.b, x.a),
+    }
+}
+
+fn Aes.unlast(aes: Aes, a: u32, b: u32, c: u32, d: u32) -> u32 {
+    (aes.inverse[byte_of(a, 0)].to_u32() << 24) | (aes.inverse[byte_of(b, 1)].to_u32() << 16)
+        | (aes.inverse[byte_of(c, 2)].to_u32() << 8) | aes.inverse[byte_of(d, 3)].to_u32()
+}
+
+/// Undoes the mixing of a column.
+fn unmix(x: u32) -> u32 {
+    let mixed = 0u32
+    for n in 0u32..4 {
+        let one = ((x >> (24 - n * 8)) & 255)
+        let two = double(one)
+        let four = double(two)
+        let eight = double(four)
+        let word = ((eight ^ four ^ two) << 24) | ((eight ^ one) << 16) | ((eight ^ four ^ one) << 8) | (eight ^ two ^ one)
+        mixed = mixed ^ (if n == 0 { word } else { turn(word, 32 - n * 8) })
+    }
+    mixed
+}

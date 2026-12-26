@@ -29,8 +29,7 @@
 <div data-slot="stack">
   <DialogTitle>{pkg.folder || pkg.name || "Open the page"}</DialogTitle>
   <DialogDescription>
-    Solve the captcha there, pick Mega if there are several mirrors, and press "Send to bdownloader". That button needs
-    the <a href="/clicknload.user.js" target="_blank">browser script</a>.
+    Solve the captcha there, pick Mega if there are several mirrors, and copy the links into the box below.
   </DialogDescription>
 </div>
 <div>
@@ -43,7 +42,7 @@
   </Button>
 </div>
 <div class="paste">
-  <Label for="container-links">Or paste the links from the page</Label>
+  <Label for="container-links">Links from the page</Label>
   <Textarea
     id="container-links"
     rows={3}
@@ -58,11 +57,6 @@
 </div>
 
 <style>
-  a:not([data-slot]) {
-    color: inherit;
-    text-decoration: underline;
-  }
-
   .paste {
     display: grid;
     gap: var(--space-2);

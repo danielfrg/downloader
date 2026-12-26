@@ -1,0 +1,87 @@
+/// Feature tests: requests go through the routes, without a network.
+namespace bdownloader.tests
+
+layer TestFiles: bdownloader.services.WebFiles {
+    fn dir() -> str { "/web" }
+}
+
+layer TestAssets: bdownloader.inertia.Assets {
+    fn current() -> bdownloader.inertia.Frontend { bdownloader.inertia.Frontend { tags: "", version: "v1" } }
+}
+
+layer TestStatus: bdownloader.services.Status {
+    fn current() -> bdownloader.services.AppStatus {
+        bdownloader.services.AppStatus { name: "test", version: "1", message: "hi" }
+    }
+}
+
+/// The app, with files in memory.
+bundle TestApp = {
+    bdownloader.routes.Web.App,
+    bdownloader.bootstrap.WebHandlers,
+    bdownloader.bootstrap.ApiHandlers,
+    bdownloader.handlers.mcp.AppTools,
+    TestStatus,
+    TestFiles,
+    TestAssets,
+    std.sys.MemFs,
+}
+
+const JSON: str = "Content-Type: application/json\r\n"
+const CALL: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#
+
+test "the health check answers" {
+    provide { TestApp } {
+        let res = http.call(.Get, "/healthz")
+        assert res.status == 200
+        assert res.body == .Text("ok")
+    }
+}
+
+test "the home page is given the status" {
+    provide { TestApp } {
+        let res = http.call(.Get, "/", "X-Inertia: true\r\nX-Inertia-Version: v1\r\n")
+        assert res.status == 200
+        assert res.body == .Text(r#"{"component":"Downloads/Index","props":{"status":{"name":"test","version":"1","message":"hi"}},"url":"/","version":"v1"}"#)
+    }
+}
+
+test "the API gives the status as JSON" {
+    provide { TestApp } {
+        let res = http.call(.Get, "/api/status")
+        assert res.status == 200
+        assert res.content_type == "application/json"
+        assert res.body == .Text(r#"{"name":"test","version":"1","message":"hi"}"#)
+    }
+}
+
+test "an agent gets the same status" {
+    provide { TestApp } {
+        let res = http.call(.Post, "/mcp", JSON, CALL)
+        assert res.status == 200
+        assert res.content_type == "application/json"
+        let .Text(body) = res.body else { assert false; return }
+        assert body.contains(r#""structuredContent":{"name":"test","version":"1","message":"hi"}"#)
+        assert http.call(.Post, "/mcp", JSON, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).status == 202
+        assert http.call(.Get, "/mcp").status == 405
+    }
+}
+
+test "a page of another site can't use MCP" {
+    provide { TestApp } {
+        assert http.call(.Post, "/mcp", "${JSON}Host: localhost\r\nOrigin: http://example.com\r\n", CALL).status == 403
+        assert http.call(.Post, "/mcp", "Content-Type: text/plain\r\n", CALL).status == 415
+    }
+}
+
+test "the frontend's files are served, and nothing outside their folder" {
+    provide { TestApp } {
+        std.sys.Fs.make_dir_all("/web/assets")?
+        std.sys.write_text("/web/assets/app-1.js", "hello()")?
+        std.sys.write_text("/web/secret.txt", "secret")?
+        assert http.call(.Get, "/assets/app-1.js").status == 200
+        assert http.call(.Get, "/assets/app-2.js").status == 404
+        assert http.call(.Get, "/assets/../secret.txt").status != 200
+        assert http.call(.Get, "/assets/%2e%2e/secret.txt").status != 200
+    }
+}

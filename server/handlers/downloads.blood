@@ -1,0 +1,10 @@
+namespace bdownloader.handlers.downloads
+
+/// The props of `web/src/pages/Downloads/Index.svelte`.
+@derive(std.Json)
+struct Index { status: bdownloader.services.AppStatus }
+
+/// The home page.
+pub fn index(req: http.Request) -> http.Response needs { bdownloader.services.Status, bdownloader.inertia.Assets } {
+    bdownloader.inertia.render(req, "Downloads/Index", Index { status: bdownloader.services.Status.current() })
+}

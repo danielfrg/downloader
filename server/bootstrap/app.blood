@@ -1,0 +1,48 @@
+namespace bdownloader.bootstrap
+
+/// The app: the routes, the handlers that answer them and the services the handlers use.
+/// `main` adds what depends on the settings: the frontend.
+pub bundle App = { http.Exchange.FromApp, bdownloader.routes.Web.App, WebHandlers, ApiHandlers, bdownloader.handlers.mcp.AppTools, bdownloader.services.Status.Live }
+
+/// Sends each web route to its handler.
+pub layer WebHandlers: bdownloader.routes.Web
+    needs {
+        bdownloader.routes.Api, bdownloader.services.Status, bdownloader.services.WebFiles,
+        bdownloader.inertia.Assets, bdownloader.mcp.Tools, std.sys.Fs,
+    } {
+    fn downloads(req: http.Request) -> http.Response { bdownloader.handlers.downloads.index(req) }
+    fn asset(file: str) -> http.Response fails { std.NotFound } { bdownloader.handlers.assets.show(file)? }
+    fn health() -> str { bdownloader.handlers.health.show() }
+    fn mcp(req: http.Request) -> http.Response { bdownloader.handlers.mcp.store(req) }
+    fn api(mut r: http.At<bdownloader.routes.Api.Routes>) -> http.Response { bdownloader.routes.Api.handle(mut r) }
+}
+
+/// Sends each API route to its handler.
+pub layer ApiHandlers: bdownloader.routes.Api needs { bdownloader.services.Status } {
+    fn status() -> bdownloader.services.AppStatus { bdownloader.handlers.api.status.show() }
+}
+
+/// The frontend the pages load: Vite's dev server when `BDOWNLOADER_VITE` is set, the built one if not.
+pub fn frontend(settings: bdownloader.settings.Settings) -> bdownloader.inertia.Frontend
+    needs { std.sys.Fs }
+    fails { bdownloader.inertia.NotBuilt } {
+    if settings.vite is .Some(url) { return bdownloader.inertia.dev(url) }
+    bdownloader.inertia.built(settings.web)?
+}
+
+/// Serves until Ctrl-C.
+pub fn run(settings: bdownloader.settings.Settings)
+    needs {
+        http.Exchange, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+    }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: settings.host.bits(), port: settings.port })?
+    defer handle.release()
+    std.sys.Stdio.eprintln("bdownloader is listening on http://${settings.host}:${settings.port}")
+    // Parts of the http package that aren't used.
+    provide { http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        http.BoundServer.run_on_signals(move server, signals)?
+    }
+}

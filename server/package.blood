@@ -1,0 +1,16 @@
+Package {
+    name: "bdownloader"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    entry: "bdownloader.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+    ]
+    // What the http package's own dependencies may use.
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

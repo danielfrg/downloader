@@ -1,0 +1,5 @@
+namespace bdownloader.handlers.api.status
+
+pub fn show() -> bdownloader.services.AppStatus needs { bdownloader.services.Status } {
+    bdownloader.services.Status.current()
+}

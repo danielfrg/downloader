@@ -1,0 +1,108 @@
+/// The server side of MCP (https://modelcontextprotocol.io), without sessions: a JSON-RPC message goes
+/// in and its answer comes out. What the tools are and do is up to `Tools`.
+namespace bdownloader.mcp
+
+const NEWEST_PROTOCOL: str = "2025-11-25"
+
+@derive(std.Json, Eq, Show)
+pub struct ServerInfo { name: str, version: str }
+
+/// Something an agent can do.
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct Tool {
+    name: str,
+    description: str,
+    /// JSON Schema of the arguments, as JSON.
+    @std.Json(raw: true) input_schema: str,
+}
+
+@derive(Eq, Show)
+pub struct UnknownTool { name: str }
+
+pub service Tools {
+    fn server() -> ServerInfo
+    fn list() -> Vec<Tool>
+    /// Takes and returns a JSON object.
+    fn call(name: str, arguments: str) -> str fails { UnknownTool }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct InitializeParams { @std.Json(default: true) protocol_version: str }
+
+@derive(std.Json, Copy)
+struct ToolsCapability { @std.Json(rename: "listChanged") list_changed: bool }
+
+@derive(std.Json, Copy)
+struct Capabilities { tools: ToolsCapability }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Initialized { protocol_version: str, capabilities: Capabilities, server_info: ServerInfo }
+
+@derive(std.Json, Copy)
+struct Empty {}
+
+@derive(std.Json)
+struct ToolList { tools: Vec<Tool> }
+
+@derive(std.Json)
+struct CallParams { name: str, arguments: Option<std.json.Value> }
+
+@derive(std.Json)
+struct Content { @std.Json(rename: "type") kind: str, text: str }
+
+/// The output twice: as data, and as text for clients that only read that.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Called { content: Vec<Content>, @std.Json(raw: true) structured_content: str }
+
+/// The answer to a message, as JSON. `.None` when it doesn't get one, like a notification.
+pub fn answer(input: [u8]) -> Option<str> needs { Tools } {
+    let parsed = jsonrpc.parse_message_bytes(input) catch {
+        jsonrpc.Error { code, message, .. } => return .Some(failure(.Null, jsonrpc.RpcError.new(code, message.clone())))
+    }
+    let .Request { request } = parsed else { return .None }
+    .Some(try { result(request)? } catch { jsonrpc.RpcError { code, message, .. } =>
+        failure(request.id, jsonrpc.RpcError.new(code, message.clone()))
+    })
+}
+
+fn result(req: jsonrpc.Request) -> str needs { Tools } fails { jsonrpc.RpcError } {
+    match req.method {
+        "initialize" => {
+            let asked = req.decode_params<InitializeParams>()?.protocol_version
+            // What is answered here is the same in all of them.
+            let version = match asked {
+                "2025-06-18" | "2025-03-26" | "2024-11-05" => asked.clone(),
+                _ => NEWEST_PROTOCOL.clone(),
+            }
+            let capabilities = Capabilities { tools: ToolsCapability { list_changed: false } }
+            success(req.id, Initialized { protocol_version: version, capabilities, server_info: Tools.server() })
+        }
+        "ping" => success(req.id, Empty {}),
+        "tools/list" => success(req.id, ToolList { tools: Tools.list() }),
+        "tools/call" => {
+            let params = req.decode_params<CallParams>()?
+            let arguments = if params.arguments is .Some(sent) { std.json.encode(sent) } else { "{}" }
+            let output = Tools.call(params.name, arguments) catch {
+                UnknownTool { name } => fail jsonrpc.RpcError.invalid_params("unknown tool: $name")
+            }
+            success(req.id, Called { content: [Content { kind: "text", text: output.clone() }], structured_content: output })
+        }
+        _ => fail jsonrpc.RpcError.method_not_found_name(req.method),
+    }
+}
+
+fn success<T: std.Json>(id: jsonrpc.Id, value: T) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(id, value, mut out)
+    out.to_str() ?? ""
+}
+
+fn failure(id: jsonrpc.Id, error: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, error, mut out)
+    out.to_str() ?? ""
+}

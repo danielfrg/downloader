@@ -1,0 +1,47 @@
+namespace bdownloader.mcp
+
+/// One tool, which returns its arguments.
+layer Echo: Tools {
+    fn server() -> ServerInfo { ServerInfo { name: "echo", version: "1" } }
+    fn list() -> Vec<Tool> { [Tool { name: "echo", description: "Say it back.", input_schema: r#"{"type":"object"}"# }] }
+    fn call(name: str, arguments: str) -> str fails { UnknownTool } {
+        if name == "echo" { arguments.clone() } else { fail UnknownTool { name: name.clone() } }
+    }
+}
+
+test "a client gets the version it asks for, or the newest" {
+    provide { Echo } {
+        let known = answer(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#)
+        assert known == .Some(r#"{"jsonrpc":"2.0","result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"echo","version":"1"}},"id":1}"#)
+        let other = answer(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#) ?? ""
+        assert other.contains(r#""protocolVersion":"2025-11-25""#)
+    }
+}
+
+test "tools are listed with their schema" {
+    provide { Echo } {
+        assert answer(r#"{"jsonrpc":"2.0","id":"a","method":"tools/list"}"#)
+            == .Some(r#"{"jsonrpc":"2.0","result":{"tools":[{"name":"echo","description":"Say it back.","inputSchema":{"type":"object"}}]},"id":"a"}"#)
+    }
+}
+
+test "a tool gets its arguments, and its output is sent as data and as text" {
+    provide { Echo } {
+        assert answer(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"n":1}}}"#)
+            == .Some(r#"{"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"{\"n\":1}"}],"structuredContent":{"n":1}},"id":2}"#)
+        let without = answer(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo"}}"#) ?? ""
+        assert without.contains(r#""structuredContent":{}"#)
+    }
+}
+
+test "what can't be done is an error" {
+    provide { Echo } {
+        assert (answer(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope"}}"#) ?? "").contains("-32602")
+        assert (answer(r#"{"jsonrpc":"2.0","id":3,"method":"nope"}"#) ?? "").contains("-32601")
+        assert (answer("{") ?? "").contains("-32700")
+    }
+}
+
+test "notifications get no answer" {
+    provide { Echo } { assert answer(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == .None }
+}

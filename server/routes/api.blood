@@ -1,0 +1,10 @@
+namespace bdownloader.routes
+
+/// The JSON API, under `/api`, for scripts and other clients. This is also its contract: what each
+/// route takes and returns.
+@derive(http.Api)
+pub service Api {
+    /// What is running.
+    @http.get(path: "/status")
+    fn status() -> bdownloader.services.AppStatus
+}

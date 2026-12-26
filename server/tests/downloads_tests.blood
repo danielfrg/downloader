@@ -5,8 +5,11 @@ namespace bdownloader.tests
 shareable service Folder { fn count() -> u64 }
 
 layer FakeSites(videos: u64): bdownloader.services.Sites needs { bdownloader.services.Progress, std.sys.Fs } {
-    fn clean(link: str) -> Option<str> { if link.starts_with("https://site.example/") { .Some(link.clone()) } else { .None } }
+    fn clean(link: str) -> Option<str> {
+        if link.starts_with("https://site.example/") || link.starts_with("https://box.example/") { .Some(link.clone()) } else { .None }
+    }
     fn site(_link: str) -> str { "fake" }
+    fn is_container(link: str) -> bool { link.starts_with("https://box.example/") }
     fn list(link: str) -> bdownloader.sites.Listing fails { bdownloader.sites.Error } {
         if link.contains("gone") { fail .Broken { message: "gone" } }
         if link.contains("busy") { fail .Failed { message: "busy" } }

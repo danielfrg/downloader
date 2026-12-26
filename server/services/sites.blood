@@ -1,12 +1,18 @@
 namespace bdownloader.services
 
-/// The sites we can download from. So far that is only Mega.
+const MEGA: str = "mega"
+const FILECRYPT: str = "filecrypt"
+
+/// The sites we know. Hosts have files to download: Mega. Containers only have links to other sites, on a page
+/// that a person has to open: Filecrypt.
 pub service Sites {
     /// The link the way we write it, or `.None` when no site has links like it. The same thing always
     /// gives the same link.
     fn clean(link: str) -> Option<str>
     /// The site a clean link is of.
     fn site(link: str) -> str
+    /// Whether a clean link is to a container, which can't be listed.
+    fn is_container(link: str) -> bool
     fn list(link: str) -> bdownloader.sites.Listing fails { bdownloader.sites.Error }
     /// Downloads a file of `site` to `path`, going on where an earlier try stopped, and tells
     /// `Progress` about it.
@@ -15,10 +21,20 @@ pub service Sites {
 
 pub layer Sites.Live: Sites
     needs { bdownloader.mega.Api, Progress, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
-    fn clean(link: str) -> Option<str> { bdownloader.mega.clean(link) }
-    fn site(_link: str) -> str { "mega" }
-    fn list(link: str) -> bdownloader.sites.Listing fails { bdownloader.sites.Error } { bdownloader.mega.list(link)? }
-    fn fetch(_site: str, source: str, path: str, file: i64) fails { bdownloader.sites.Error } {
+    fn clean(link: str) -> Option<str> {
+        if bdownloader.mega.clean(link) is .Some(clean) { return .Some(clean.clone()) }
+        bdownloader.filecrypt.clean(link)
+    }
+    fn site(link: str) -> str { if bdownloader.filecrypt.clean(link) is .Some(_) { FILECRYPT } else { MEGA } }
+    fn is_container(link: str) -> bool { Sites.site(link) == FILECRYPT }
+    fn list(link: str) -> bdownloader.sites.Listing fails { bdownloader.sites.Error } {
+        if Sites.site(link) != MEGA { fail no_files() }
+        bdownloader.mega.list(link)?
+    }
+    fn fetch(site: str, source: str, path: str, file: i64) fails { bdownloader.sites.Error } {
+        if site != MEGA { fail no_files() }
         bdownloader.mega.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
     }
 }
+
+fn no_files() -> bdownloader.sites.Error { .Broken { message: "nothing can be downloaded from this site" } }

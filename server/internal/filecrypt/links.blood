@@ -1,0 +1,32 @@
+/// Filecrypt (https://filecrypt.cc). It has no files, only pages with links to other sites, behind a captcha.
+/// A person opens those in a browser: nothing here asks Filecrypt for anything.
+namespace bdownloader.filecrypt
+
+const MAX_ID: u64 = 32
+
+/// A link to a container the way we write it, so the same one always has the same link. `.None` when it
+/// isn't one. Which mirror it is about is left out, because that is chosen on the page.
+pub fn clean(text: str) -> Option<str> {
+    let rest = text.trim()
+    for start in ["https://", "http://", "www."] {
+        if rest.starts_with(start) { rest = rest[start.len()..rest.len()].clone() }
+    }
+    let id = ""
+    for host in ["filecrypt.cc", "filecrypt.co", "filecrypt.to"] {
+        let start = "$host/Container/"
+        if rest.starts_with(start) { id = rest[start.len()..rest.len()].clone() }
+    }
+    id = id.split("#")[0].split("?")[0].clone()
+    if id.ends_with(".html") { id = id[0..id.len() - 5].clone() }
+    if !is_id(id) { return .None }
+    .Some("https://filecrypt.cc/Container/$id.html")
+}
+
+/// It becomes part of a link that is opened.
+fn is_id(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_ID { return false }
+    for c in text.chars() {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}

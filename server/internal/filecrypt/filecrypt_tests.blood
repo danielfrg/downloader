@@ -1,0 +1,18 @@
+namespace bdownloader.filecrypt
+
+test "links to containers are read" {
+    let container = "https://filecrypt.cc/Container/ABCDEF0123.html"
+    for link in [
+        container.clone(), "http://www.filecrypt.co/Container/ABCDEF0123", "filecrypt.to/Container/ABCDEF0123.html?mirror=1",
+        " https://filecrypt.cc/Container/ABCDEF0123.html#top ",
+    ] {
+        assert clean(link) == .Some(container.clone())
+    }
+    for bad in [
+        "", "https://filecrypt.cc/", "https://filecrypt.cc/Container/", "https://filecrypt.cc/Link/ABCDEF0123.html",
+        "https://filecrypt.cc/Container/AB\"CD.html", "https://filecrypt.cc.example.com/Container/ABCDEF0123.html",
+        "https://filecrypt.cc/Container/ABCDEF0123/more", "https://filecrypt.cc/Container/${"A".repeat(33)}.html",
+    ] {
+        assert clean(bad) is .None
+    }
+}

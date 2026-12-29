@@ -1,52 +1,52 @@
 /// Feature tests: requests go through the routes, without a network.
-namespace bdownloader.tests
+namespace downloader.tests
 
-layer TestFiles: bdownloader.services.WebFiles {
+layer TestFiles: downloader.services.WebFiles {
     fn dir() -> str { "/web" }
 }
 
-layer TestAssets: bdownloader.inertia.Assets {
-    fn current() -> bdownloader.inertia.Frontend { bdownloader.inertia.Frontend { tags: "", version: "v1" } }
+layer TestAssets: downloader.inertia.Assets {
+    fn current() -> downloader.inertia.Frontend { downloader.inertia.Frontend { tags: "", version: "v1" } }
 }
 
-layer TestStatus: bdownloader.services.Status {
-    fn current() -> bdownloader.services.AppStatus {
-        bdownloader.services.AppStatus { name: "test", version: "1" }
+layer TestStatus: downloader.services.Status {
+    fn current() -> downloader.services.AppStatus {
+        downloader.services.AppStatus { name: "test", version: "1" }
     }
 }
 
 /// One package, 7.
-layer TestDownloads: bdownloader.services.Downloads {
-    fn list() -> Vec<bdownloader.downloads.Package> fails { bdownloader.downloads.Error } {
-        let file = bdownloader.downloads.File {
+layer TestDownloads: downloader.services.Downloads {
+    fn list() -> Vec<downloader.downloads.Package> fails { downloader.downloads.Error } {
+        let file = downloader.downloads.File {
             id: 3, name: "a.mkv", folder: "Show", size: 10, status: "downloading", known: false, error: "", retry_at: 0, done: 4, speed: 2,
         }
-        [bdownloader.downloads.Package {
+        [downloader.downloads.Package {
             id: 7, link: "https://site.example/show", name: "Show", folder: "", state: "ready", error: "", skipped: 0, gone: 0, files: [file],
         }]
     }
-    fn choose(package: i64, _files: [i64]) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
-    fn add(links: [str], folder: str, _start: bool) -> Vec<i64> fails { bdownloader.downloads.Error } {
+    fn choose(package: i64, _files: [i64]) fails { downloader.downloads.Error } { if package != 7 { fail .NotFound } }
+    fn add(links: [str], folder: str, _start: bool) -> Vec<i64> fails { downloader.downloads.Error } {
         if folder.contains(" ") { fail .BadFolder { folder: folder.clone() } }
         for link in links { if !link.starts_with("https://site.example/") { fail .Unsupported { link: link.clone() } } }
         [7]
     }
-    fn give(package: i64, links: [str], _name: str) fails { bdownloader.downloads.Error } {
+    fn give(package: i64, links: [str], _name: str) fails { downloader.downloads.Error } {
         if package != 7 { fail .NotFound }
         if links.is_empty() { fail .NotContainer }
     }
-    fn check(package: i64) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
-    fn remove(package: i64) fails { bdownloader.downloads.Error } { if package != 7 { fail .NotFound } }
-    fn retry(file: i64) fails { bdownloader.downloads.Error } { if file != 3 { fail .NotFound } }
+    fn check(package: i64) fails { downloader.downloads.Error } { if package != 7 { fail .NotFound } }
+    fn remove(package: i64) fails { downloader.downloads.Error } { if package != 7 { fail .NotFound } }
+    fn retry(file: i64) fails { downloader.downloads.Error } { if file != 3 { fail .NotFound } }
 }
 
 /// The app, with files in memory.
 bundle TestApp = {
-    bdownloader.routes.OwnPages,
-    bdownloader.routes.Web.App,
-    bdownloader.bootstrap.WebHandlers,
-    bdownloader.bootstrap.ApiHandlers,
-    bdownloader.handlers.mcp.AppTools,
+    downloader.routes.OwnPages,
+    downloader.routes.Web.App,
+    downloader.bootstrap.WebHandlers,
+    downloader.bootstrap.ApiHandlers,
+    downloader.handlers.mcp.AppTools,
     TestStatus,
     TestDownloads,
     TestFiles,
@@ -180,7 +180,7 @@ test "a page of another site can't change anything" {
 test "the browser's script knows where the app is" {
     provide { TestApp } {
         std.sys.Fs.make_dir_all("/web")?
-        std.sys.write_text("/web/clicknload.user.js", r#"const APP = "https://bdownloader.example.com";"#)?
+        std.sys.write_text("/web/clicknload.user.js", r#"const APP = "https://downloader.example.com";"#)?
         assert http.call(.Get, "/clicknload.user.js", "Host: localhost:8090\r\n").body == .Text(r#"const APP = "http://localhost:8090";"#)
         let behind_proxy = http.call(.Get, "/clicknload.user.js", "Host: get.example.com\r\nX-Forwarded-Proto: https\r\n")
         assert behind_proxy.body == .Text(r#"const APP = "https://get.example.com";"#)

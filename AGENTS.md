@@ -1,6 +1,6 @@
 # Agent instructions
 
-bdownloader is a self-hosted download manager written in Blood, in the spirit of JDownloader and pyLoad.
+downloader is a self-hosted download manager written in Blood, in the spirit of JDownloader and pyLoad.
 It downloads from Mega: see [PLAN.md](PLAN.md) for what comes next.
 
 The sources of both are good references for how a site works: `~/code/pyload` and `~/code/jdownloader`.

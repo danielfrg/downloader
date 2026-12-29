@@ -1,30 +1,30 @@
 /// Links, the list and the workers together, with a site and files in memory.
-namespace bdownloader.tests
+namespace downloader.tests
 
 /// What is in the folder `https://site.example/show`: this many videos.
 shareable service Folder { fn count() -> u64 }
 
-layer FakeSites(videos: u64): bdownloader.services.Sites needs { bdownloader.services.Progress, std.sys.Fs } {
+layer FakeSites(videos: u64): downloader.services.Sites needs { downloader.services.Progress, std.sys.Fs } {
     fn clean(link: str) -> Option<str> {
         if link.starts_with("https://site.example/") || link.starts_with("https://box.example/") { .Some(link.clone()) } else { .None }
     }
     fn site(_link: str) -> str { "fake" }
     fn is_container(link: str) -> bool { link.starts_with("https://box.example/") }
-    fn list(link: str) -> bdownloader.sites.Listing fails { bdownloader.sites.Error } {
+    fn list(link: str) -> downloader.sites.Listing fails { downloader.sites.Error } {
         if link.contains("gone") { fail .Broken { message: "gone" } }
         if link.contains("busy") { fail .Failed { message: "busy" } }
         let parts = link.split("/file/")
         if parts.len() == 2 {
             let part = parts[1].clone()
-            let file = bdownloader.sites.RemoteFile { id: "video$part", name: "Part $part.mkv", folder: "", size: 3, source: part.clone() }
-            return bdownloader.sites.Listing { name: "Part $part.mkv", files: [file] }
+            let file = downloader.sites.RemoteFile { id: "video$part", name: "Part $part.mkv", folder: "", size: 3, source: part.clone() }
+            return downloader.sites.Listing { name: "Part $part.mkv", files: [file] }
         }
-        let files = [bdownloader.sites.RemoteFile { id: "video$i", name: "Video.mkv", folder: "Show", size: 3, source: "$i" } for i in 0..videos]
-        bdownloader.sites.Listing { name: "Show", files }
+        let files = [downloader.sites.RemoteFile { id: "video$i", name: "Video.mkv", folder: "Show", size: 3, source: "$i" } for i in 0..videos]
+        downloader.sites.Listing { name: "Show", files }
     }
-    fn fetch(_site: str, source: str, path: str, file: i64) fails { bdownloader.sites.Error } {
+    fn fetch(_site: str, source: str, path: str, file: i64) fails { downloader.sites.Error } {
         if source == "9" { fail .Wait { message: "limit", seconds: 60 } }
-        if !bdownloader.services.Progress.report(file, 3) { fail .Stopped }
+        if !downloader.services.Progress.report(file, 3) { fail .Stopped }
         std.sys.write_text(path, "v$source") catch { _ => fail .Failed { message: "disk" } }
     }
 }
@@ -35,50 +35,50 @@ const BOX: str = "https://box.example/a"
 const PART: str = "https://site.example/file"
 
 /// Does all there is to do.
-fn work() needs { sql.Db, bdownloader.services.Sites, bdownloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
-    while bdownloader.workers.links.work()? {}
-    while bdownloader.workers.files.work(DIR)? {}
+fn work() needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+    while downloader.workers.links.work()? {}
+    while downloader.workers.files.work(DIR)? {}
 }
 
 /// The only package, and the status of each of its files.
-fn show() -> bdownloader.downloads.Package needs { sql.Db } fails { sql.Error } { bdownloader.downloads.list()?[0].clone() }
+fn show() -> downloader.downloads.Package needs { sql.Db } fails { sql.Error } { downloader.downloads.list()?[0].clone() }
 fn statuses() -> str needs { sql.Db } fails { sql.Error } { std.text.join([f.status.clone() for f in show()?.files], " ") }
 
 test "nothing is downloaded until the files are chosen" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(3) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add(SHOW, "", false)?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(3) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add(SHOW, "", false)?
         // Not before it is known what there is.
-        assert !bdownloader.downloads.choose(id, [])?
+        assert !downloader.downloads.choose(id, [])?
         work()?
         assert show()?.state == "choosing"
         assert statuses()? == "offered offered offered"
 
         let files = show()?.files
-        assert bdownloader.downloads.choose(id, [files[1].id])?
+        assert downloader.downloads.choose(id, [files[1].id])?
         assert show()?.state == "ready"
         work()?
         assert statuses()? == "skipped finished skipped"
         assert std.sys.Fs.read_text("/downloads/Show/Video.mkv")? == "v1"
 
         // Another one later. What is there stays.
-        assert bdownloader.downloads.choose(id, [files[2].id])?
+        assert downloader.downloads.choose(id, [files[2].id])?
         work()?
         assert statuses()? == "skipped finished finished"
-        assert !bdownloader.downloads.choose(99, [])?
+        assert !downloader.downloads.choose(99, [])?
     }
 }
 
 test "a folder that has a new file offers only that one" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory } {
-        bdownloader.downloads.start()?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory } {
+        downloader.downloads.start()?
         provide { FakeSites(4) } {
-            let id = bdownloader.downloads.add(SHOW, "", true)?
+            let id = downloader.downloads.add(SHOW, "", true)?
             work()?
             assert statuses()? == "finished finished finished finished"
             // They all have the same name.
             assert std.sys.Fs.read_text("/downloads/Show/Video (3).mkv")? == "v3"
-            assert bdownloader.downloads.check(id)?
+            assert downloader.downloads.check(id)?
             work()?
             // Nothing new, so there is nothing to choose.
             assert show()?.state == "ready"
@@ -87,26 +87,26 @@ test "a folder that has a new file offers only that one" {
             // The files can be moved away in the meantime.
             std.sys.Fs.remove_tree("/downloads/Show")?
             let id = show()?.id
-            assert bdownloader.downloads.check(id)?
+            assert downloader.downloads.check(id)?
             work()?
             assert show()?.state == "choosing"
             assert statuses()? == "finished finished finished finished offered"
-            assert bdownloader.downloads.choose(id, [show()?.files[4].id])?
+            assert downloader.downloads.choose(id, [show()?.files[4].id])?
             work()?
             assert std.sys.Fs.read_text("/downloads/Show/Video.mkv")? == "v4"
             assert !std.sys.Fs.exists("/downloads/Show/Video (1).mkv")?
 
             // They are known, also when the package was taken off the list.
-            bdownloader.downloads.remove(id)?
-            assert bdownloader.downloads.list()?.is_empty()
-            bdownloader.downloads.add(SHOW, "", true)?
+            downloader.downloads.remove(id)?
+            assert downloader.downloads.list()?.is_empty()
+            downloader.downloads.add(SHOW, "", true)?
             work()?
             assert statuses()? == "skipped skipped skipped skipped skipped"
             assert show()?.files.all({ f => f.known })
 
             // But not when someone wants them again.
             let ids = [f.id for f in show()?.files]
-            assert bdownloader.downloads.choose(show()?.id, ids)?
+            assert downloader.downloads.choose(show()?.id, ids)?
             work()?
             assert statuses()? == "finished finished finished finished finished"
         }
@@ -114,24 +114,24 @@ test "a folder that has a new file offers only that one" {
 }
 
 test "what fails is tried again, but not what is gone" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(10) } {
-        bdownloader.downloads.start()?
-        bdownloader.downloads.add("https://site.example/gone", "", false)?
-        bdownloader.downloads.add("https://site.example/busy", "", false)?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(10) } {
+        downloader.downloads.start()?
+        downloader.downloads.add("https://site.example/gone", "", false)?
+        downloader.downloads.add("https://site.example/busy", "", false)?
         work()?
-        let all = bdownloader.downloads.list()?
+        let all = downloader.downloads.list()?
         assert (all[1].state.clone(), all[1].error.clone()) == ("failed", "gone")
         assert (all[0].state.clone(), all[0].error.clone()) == ("listing", "busy")
         for _ in 0..4 {
             std.sys.Clock.Test.advance(std.time.seconds(600))
             work()?
         }
-        assert bdownloader.downloads.list()?[0].state == "failed"
+        assert downloader.downloads.list()?[0].state == "failed"
 
-        bdownloader.downloads.add(SHOW, "", true)?
-        while bdownloader.workers.links.work()? {}
-        while bdownloader.workers.files.work(DIR)? {}
-        let files = bdownloader.downloads.list()?[0].files.clone()
+        downloader.downloads.add(SHOW, "", true)?
+        while downloader.workers.links.work()? {}
+        while downloader.workers.files.work(DIR)? {}
+        let files = downloader.downloads.list()?[0].files.clone()
         // Waiting isn't failing.
         assert (files[9].status.clone(), files[9].error.clone()) == ("queued", "limit")
         assert files[9].retry_at > 0
@@ -139,9 +139,9 @@ test "what fails is tried again, but not what is gone" {
 }
 
 test "files go in the folder someone chose" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        bdownloader.downloads.add(SHOW, "my-show", true)?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        downloader.downloads.add(SHOW, "my-show", true)?
         work()?
         assert std.sys.Fs.read_text("/downloads/my-show/Video.mkv")? == "v0"
         assert std.sys.Fs.read_text("/downloads/my-show/Video (1).mkv")? == "v1"
@@ -149,67 +149,67 @@ test "files go in the folder someone chose" {
         assert (show()?.folder, show()?.name, show()?.files[0].folder.clone()) == ("my-show", "Show", "my-show")
 
         // It stays when the link is added again without one, and can be another one.
-        bdownloader.downloads.add(SHOW, "", false)?
+        downloader.downloads.add(SHOW, "", false)?
         work()?
         assert show()?.folder == "my-show"
-        bdownloader.downloads.add(SHOW, "other", false)?
+        downloader.downloads.add(SHOW, "other", false)?
         work()?
         assert show()?.files[0].folder == "other"
     }
 }
 
 test "a chosen folder takes the place of the site's, and what is in it stays" {
-    assert bdownloader.downloads.place("", "Show/Season 1") == "Show/Season 1"
-    assert bdownloader.downloads.place("my-show", "Show/Season 1/Extras") == "my-show/Season 1/Extras"
-    assert bdownloader.downloads.place("my-show", "Show") == "my-show"
-    assert bdownloader.downloads.place("my-show", "") == "my-show"
+    assert downloader.downloads.place("", "Show/Season 1") == "Show/Season 1"
+    assert downloader.downloads.place("my-show", "Show/Season 1/Extras") == "my-show/Season 1/Extras"
+    assert downloader.downloads.place("my-show", "Show") == "my-show"
+    assert downloader.downloads.place("my-show", "") == "my-show"
 }
 
 test "folders have lowercase letters, numbers and dashes" {
-    for good in ["a", "my-show", "show-2", "2026"] { assert bdownloader.downloads.is_folder(good) }
+    for good in ["a", "my-show", "show-2", "2026"] { assert downloader.downloads.is_folder(good) }
     for bad in ["", "My-show", "my show", "my_show", "-a", "a-", "a--b", "a/b", "..", "é", "a".repeat(101)] {
-        assert !bdownloader.downloads.is_folder(bad)
+        assert !downloader.downloads.is_folder(bad)
     }
 }
 
 test "a container waits for its links, and they become one package" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add_container(BOX, "")?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add_container(BOX, "")?
         work()?
         assert show()?.state == "opening"
 
-        assert bdownloader.downloads.give(id, ["$PART/1", "$PART/2", "$PART/2"], 3, "My/Box")?
+        assert downloader.downloads.give(id, ["$PART/1", "$PART/2", "$PART/2"], 3, "My/Box")?
         work()?
         let box = show()?
-        assert bdownloader.downloads.list()?.len() == 1
+        assert downloader.downloads.list()?.len() == 1
         assert (box.state.clone(), box.name.clone(), box.skipped, box.gone) == ("choosing", "My_Box", 3, 0)
         assert statuses()? == "offered offered"
         assert box.files.all({ f => f.folder == "My_Box" })
 
         // The same container again is the same package, which waits again.
-        assert bdownloader.downloads.add_container(BOX, "")? == id
+        assert downloader.downloads.add_container(BOX, "")? == id
         assert show()?.state == "opening"
         // Without a name it keeps the one it has.
-        assert bdownloader.downloads.give(id, ["$PART/1"], 0, "")?
+        assert downloader.downloads.give(id, ["$PART/1"], 0, "")?
         assert show()?.name == "My_Box"
-        bdownloader.downloads.remove(id)?
-        let other = bdownloader.downloads.add_container(BOX, "")?
-        assert bdownloader.downloads.give(other, ["$PART/1"], 0, "")?
+        downloader.downloads.remove(id)?
+        let other = downloader.downloads.add_container(BOX, "")?
+        assert downloader.downloads.give(other, ["$PART/1"], 0, "")?
         assert show()?.name == "Filecrypt"
     }
 }
 
 test "links given again don't bring files twice" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add_container(BOX, "")?
-        assert bdownloader.downloads.give(id, ["$PART/1", "$PART/2"], 0, "Box")?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add_container(BOX, "")?
+        assert downloader.downloads.give(id, ["$PART/1", "$PART/2"], 0, "Box")?
         work()?
         let ids = [f.id for f in show()?.files]
-        assert bdownloader.downloads.choose(id, ids)?
+        assert downloader.downloads.choose(id, ids)?
         work()?
-        assert bdownloader.downloads.give(id, ["$PART/1", "$PART/2", "$PART/3"], 0, "Box")?
+        assert downloader.downloads.give(id, ["$PART/1", "$PART/2", "$PART/3"], 0, "Box")?
         work()?
         assert statuses()? == "finished finished offered"
         assert std.sys.Fs.read_text("/downloads/Box/Part 1.mkv")? == "v1"
@@ -217,27 +217,27 @@ test "links given again don't bring files twice" {
 }
 
 test "a link that is gone doesn't stop the others" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add_container(BOX, "")?
-        assert bdownloader.downloads.give(id, ["$PART/1", "https://site.example/gone"], 0, "")?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add_container(BOX, "")?
+        assert downloader.downloads.give(id, ["$PART/1", "https://site.example/gone"], 0, "")?
         work()?
         assert (show()?.state, show()?.gone, statuses()?) == ("choosing", 1, "offered")
         // A single one says why.
-        assert bdownloader.downloads.give(id, ["https://site.example/gone"], 0, "")?
+        assert downloader.downloads.give(id, ["https://site.example/gone"], 0, "")?
         work()?
         assert (show()?.state, show()?.error) == ("failed", "gone")
-        assert bdownloader.downloads.give(id, ["https://site.example/gone", "https://site.example/gone/2"], 0, "")?
+        assert downloader.downloads.give(id, ["https://site.example/gone", "https://site.example/gone/2"], 0, "")?
         work()?
         assert (show()?.state, show()?.error) == ("failed", "nothing is behind its links any more")
     }
 }
 
 test "a link that fails for a moment is tried again with the others" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add_container(BOX, "")?
-        assert bdownloader.downloads.give(id, ["$PART/1", "https://site.example/busy"], 0, "")?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add_container(BOX, "")?
+        assert downloader.downloads.give(id, ["$PART/1", "https://site.example/busy"], 0, "")?
         work()?
         assert (show()?.state, show()?.error, show()?.files.len()) == ("listing", "busy", 0)
         for _ in 0..4 {
@@ -246,53 +246,53 @@ test "a link that fails for a moment is tried again with the others" {
         }
         assert show()?.state == "failed"
         // Its links are still there to try.
-        assert bdownloader.downloads.check(id)?
+        assert downloader.downloads.check(id)?
         assert show()?.state == "listing"
     }
 }
 
 test "a container without links that can be used says so" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add_container(BOX, "")?
-        assert bdownloader.downloads.give(id, [], 2, "")?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add_container(BOX, "")?
+        assert downloader.downloads.give(id, [], 2, "")?
         assert (show()?.state, show()?.error, show()?.skipped) == ("failed", "none of its links can be downloaded from here", 2)
-        assert bdownloader.downloads.check(id)?
+        assert downloader.downloads.check(id)?
         assert (show()?.state, show()?.error) == ("opening", "")
     }
 }
 
 test "looking for new files in a container needs its page again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add_container(BOX, "my-box")?
-        assert bdownloader.downloads.give(id, ["$PART/1", SHOW], 0, "Box")?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add_container(BOX, "my-box")?
+        assert downloader.downloads.give(id, ["$PART/1", SHOW], 0, "Box")?
         work()?
         // In the folder someone chose.
         assert show()?.files.all({ f => f.folder == "my-box" })
-        assert bdownloader.downloads.choose(id, [])?
-        assert bdownloader.downloads.check(id)?
+        assert downloader.downloads.choose(id, [])?
+        assert downloader.downloads.check(id)?
         work()?
         assert (show()?.state, show()?.files.len()) == ("opening", 2)
     }
 }
 
 test "only containers are given links" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
-        bdownloader.downloads.start()?
-        let id = bdownloader.downloads.add(SHOW, "", false)?
-        assert !bdownloader.downloads.give(id, ["$PART/1"], 0, "")?
-        assert !bdownloader.downloads.give(99, ["$PART/1"], 0, "")?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+        downloader.downloads.start()?
+        let id = downloader.downloads.add(SHOW, "", false)?
+        assert !downloader.downloads.give(id, ["$PART/1"], 0, "")?
+        assert !downloader.downloads.give(99, ["$PART/1"], 0, "")?
     }
 }
 
 test "a list from before containers still works" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         let old: Vec<sql.Migration> = []
-        for i in 0..3 { old.push(bdownloader.downloads.MIGRATIONS[i].clone()) }
+        for i in 0..3 { old.push(downloader.downloads.MIGRATIONS[i].clone()) }
         sql.migrate(old)?
         let _ = sql"INSERT INTO packages (link, name, state, error, attempts, retry_at) VALUES ($SHOW, '', 'listing', '', 0, 0)".exec()?
-        bdownloader.downloads.start()?
+        downloader.downloads.start()?
         assert show()?.skipped == 0
         work()?
         assert show()?.files.len() == 2
@@ -301,19 +301,19 @@ test "a list from before containers still works" {
 
 test "the service sorts out which links can be used" {
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, bdownloader.services.Progress.InMemory,
-        FakeSites(2), bdownloader.services.Downloads.Live(DIR),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory,
+        FakeSites(2), downloader.services.Downloads.Live(DIR),
     } {
-        bdownloader.downloads.start()?
+        downloader.downloads.start()?
         // Not even with `start` is anything downloaded before someone chose.
-        let id = bdownloader.services.Downloads.add([BOX], "", true)?[0]
+        let id = downloader.services.Downloads.add([BOX], "", true)?[0]
         assert show()?.state == "opening"
-        bdownloader.services.Downloads.give(id, [SHOW, "https://example.com/x", BOX], "Box")?
+        downloader.services.Downloads.give(id, [SHOW, "https://example.com/x", BOX], "Box")?
         work()?
         assert (show()?.state, show()?.skipped, statuses()?) == ("choosing", 2, "offered offered")
 
-        assert (try bdownloader.services.Downloads.give(99, [SHOW], "")) is .Err(.NotFound)
-        let other = bdownloader.services.Downloads.add([SHOW], "", false)?[0]
-        assert (try bdownloader.services.Downloads.give(other, [SHOW], "")) is .Err(.NotContainer)
+        assert (try downloader.services.Downloads.give(99, [SHOW], "")) is .Err(.NotFound)
+        let other = downloader.services.Downloads.add([SHOW], "", false)?[0]
+        assert (try downloader.services.Downloads.give(other, [SHOW], "")) is .Err(.NotContainer)
     }
 }

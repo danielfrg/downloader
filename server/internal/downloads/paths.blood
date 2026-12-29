@@ -1,4 +1,4 @@
-namespace bdownloader.downloads
+namespace downloader.downloads
 
 /// Most file systems allow 255 bytes. This leaves some for a number.
 const MAX_NAME: u64 = 240

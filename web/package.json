@@ -1,5 +1,5 @@
 {
-  "name": "bdownloader-web",
+  "name": "downloader-web",
   "private": true,
   "type": "module",
   "scripts": {

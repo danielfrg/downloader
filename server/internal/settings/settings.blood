@@ -1,20 +1,20 @@
-namespace bdownloader.settings
+namespace downloader.settings
 
 const DEFAULT_PORT: u16 = 8090
 
 /// What can be set from outside, with environment variables.
 pub struct Settings {
-    /// `BDOWNLOADER_HOST`: the address to listen on. `0.0.0.0` lets other computers in.
+    /// `DOWNLOADER_HOST`: the address to listen on. `0.0.0.0` lets other computers in.
     host: std.sys.Ipv4Addr,
-    /// `BDOWNLOADER_PORT`
+    /// `DOWNLOADER_PORT`
     port: u16,
-    /// `BDOWNLOADER_WEB`: the folder with the built frontend.
+    /// `DOWNLOADER_WEB`: the folder with the built frontend.
     web: str,
-    /// `BDOWNLOADER_VITE`: the address of Vite's dev server, to use it instead of the built frontend.
+    /// `DOWNLOADER_VITE`: the address of Vite's dev server, to use it instead of the built frontend.
     vite: Option<str>,
-    /// `BDOWNLOADER_DIR`: where the files go.
+    /// `DOWNLOADER_DIR`: where the files go.
     dir: str,
-    /// `BDOWNLOADER_DATABASE`: the file that remembers what was added and downloaded.
+    /// `DOWNLOADER_DATABASE`: the file that remembers what was added and downloaded.
     database: str,
 }
 
@@ -26,22 +26,22 @@ pub fn load() -> Settings needs { std.sys.Env } fails { Invalid } {
     Settings {
         host: load_host()?,
         port: load_port()?,
-        web: std.sys.Env.var("BDOWNLOADER_WEB") ?? "../web/dist",
-        vite: std.sys.Env.var("BDOWNLOADER_VITE"),
-        dir: std.sys.Env.var("BDOWNLOADER_DIR") ?? "../data/downloads",
-        database: std.sys.Env.var("BDOWNLOADER_DATABASE") ?? "../data/bdownloader.db",
+        web: std.sys.Env.var("DOWNLOADER_WEB") ?? "../web/dist",
+        vite: std.sys.Env.var("DOWNLOADER_VITE"),
+        dir: std.sys.Env.var("DOWNLOADER_DIR") ?? "../data/downloads",
+        database: std.sys.Env.var("DOWNLOADER_DATABASE") ?? "../data/downloader.db",
     }
 }
 
 /// Only this computer unless it is set, because there is no login.
 fn load_host() -> std.sys.Ipv4Addr needs { std.sys.Env } fails { Invalid } {
-    let .Some(text) = std.sys.Env.var("BDOWNLOADER_HOST") else { return std.sys.Ipv4Addr.LOCALHOST }
-    std.sys.Ipv4Addr.parse(text) ?? fail Invalid { message: "BDOWNLOADER_HOST is not an address like 0.0.0.0: $text" }
+    let .Some(text) = std.sys.Env.var("DOWNLOADER_HOST") else { return std.sys.Ipv4Addr.LOCALHOST }
+    std.sys.Ipv4Addr.parse(text) ?? fail Invalid { message: "DOWNLOADER_HOST is not an address like 0.0.0.0: $text" }
 }
 
 fn load_port() -> u16 needs { std.sys.Env } fails { Invalid } {
-    let .Some(text) = std.sys.Env.var("BDOWNLOADER_PORT") else { return DEFAULT_PORT }
+    let .Some(text) = std.sys.Env.var("DOWNLOADER_PORT") else { return DEFAULT_PORT }
     let port = std.num.parse_u64(text) ?? 0
-    if port == 0 || port > 65535 { fail Invalid { message: "BDOWNLOADER_PORT is not a port: $text" } }
+    if port == 0 || port > 65535 { fail Invalid { message: "DOWNLOADER_PORT is not a port: $text" } }
     port.to_u16()
 }

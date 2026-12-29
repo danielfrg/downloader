@@ -1,4 +1,4 @@
-# bdownloader: the server and the web client in one image.
+# downloader: the server and the web client in one image.
 
 FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS web
 WORKDIR /src
@@ -30,7 +30,7 @@ WORKDIR /src/server
 COPY server/package.blood server/package.lock ./
 RUN blood pkg fetch
 COPY server/ ./
-RUN blood build -o bdownloader
+RUN blood build -o downloader
 
 # `docker build --target test .` runs the tests on Linux.
 FROM build AS test
@@ -41,19 +41,19 @@ FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a63
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl libstdc++6 tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --uid 1000 --create-home bdownloader \
-    && install --directory --owner bdownloader /data /downloads
+    && useradd --uid 1000 --create-home downloader \
+    && install --directory --owner downloader /data /downloads
 COPY --from=web /src/dist/ /app/web/
-COPY --from=build /src/server/bdownloader /app/
-ENV BDOWNLOADER_DATABASE=/data/bdownloader.db \
-    BDOWNLOADER_DIR=/downloads \
-    BDOWNLOADER_HOST=0.0.0.0 \
-    BDOWNLOADER_PORT=8080 \
-    BDOWNLOADER_WEB=/app/web
+COPY --from=build /src/server/downloader /app/
+ENV DOWNLOADER_DATABASE=/data/downloader.db \
+    DOWNLOADER_DIR=/downloads \
+    DOWNLOADER_HOST=0.0.0.0 \
+    DOWNLOADER_PORT=8080 \
+    DOWNLOADER_WEB=/app/web
 ARG VCS_REF
-LABEL org.opencontainers.image.source="https://github.com/danielfrg/bdownloader" \
+LABEL org.opencontainers.image.source="https://github.com/danielfrg/downloader" \
       org.opencontainers.image.revision=$VCS_REF
 WORKDIR /app
 EXPOSE 8080
-USER bdownloader
-ENTRYPOINT ["/app/bdownloader"]
+USER downloader
+ENTRYPOINT ["/app/downloader"]

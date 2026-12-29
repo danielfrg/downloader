@@ -1,8 +1,8 @@
 /// How errors of the app are answered.
-namespace bdownloader.handlers
+namespace downloader.handlers
 
 /// The answer to a request that failed, with what is wrong: `{"title": ..., "status": 404, "detail": ...}`.
-pub fn answered(error: bdownloader.downloads.Error) -> http.Answered {
+pub fn answered(error: downloader.downloads.Error) -> http.Answered {
     let status = match error {
         .NotFound => 404u16,
         .Unsupported { .. } | .BadFolder { .. } | .NotContainer => 422,
@@ -13,7 +13,7 @@ pub fn answered(error: bdownloader.downloads.Error) -> http.Answered {
     http.Answered { answer: http.Response.problem(details) }
 }
 
-pub fn message(error: bdownloader.downloads.Error) -> str {
+pub fn message(error: downloader.downloads.Error) -> str {
     match error {
         .NotFound => "it isn't on the list",
         .Unsupported { link } => "no site has links like this: $link",

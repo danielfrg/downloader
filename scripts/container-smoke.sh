@@ -4,7 +4,7 @@
 set -euo pipefail
 
 image=$1
-name=bdownloader-smoke-$$
+name=downloader-smoke-$$
 trap 'docker rm --force "$name" >/dev/null 2>&1 || true' EXIT
 
 docker run --detach --name "$name" --publish 127.0.0.1::8080 "$image" >/dev/null
@@ -24,7 +24,7 @@ grep -q "$address" <<<"$(curl --fail --silent --show-error "$address/clicknload.
 echo "ok: the server"
 
 # The database is written where the image says, by a user that isn't root.
-docker exec "$name" sh -c 'test -s /data/bdownloader.db && test -w /downloads && test "$(id -u)" = 1000'
+docker exec "$name" sh -c 'test -s /data/downloader.db && test -w /downloads && test "$(id -u)" = 1000'
 echo "ok: the database and the downloads folder"
 
 docker stop --time 10 "$name" >/dev/null

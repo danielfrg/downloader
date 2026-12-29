@@ -1,9 +1,9 @@
-namespace bdownloader.mega
+namespace downloader.mega
 
 /// Where a file is right now.
 struct Place { url: str, size: u64, key: FileKey }
 
-fn locate(source: str) -> Place needs { Api } fails { bdownloader.sites.Error } {
+fn locate(source: str) -> Place needs { Api } fails { downloader.sites.Error } {
     let source = std.json.decode<Source>(source) ?? fail .Broken { message: "what is saved about this file can't be read" }
     let key = FileKey.from_bytes(decode(source.key)?)?
     let which = if source.folder.is_empty() { "p" } else { "n" }
@@ -20,7 +20,7 @@ fn locate(source: str) -> Place needs { Api } fails { bdownloader.sites.Error } 
 /// already. `on_progress` gets how many bytes are there, and returns whether to go on.
 pub fn fetch(source: str, path: str, on_progress: |u64| -> bool)
     needs { Api, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
-    fails { bdownloader.sites.Error } {
+    fails { downloader.sites.Error } {
     let place = locate(source)?
     let contents = Contents.new(place.key)
     try {
@@ -70,7 +70,7 @@ pub fn fetch(source: str, path: str, on_progress: |u64| -> bool)
         }
         std.sys.Fs.sync(file, .Stable)?
     } catch {
-        http.ClientError.Request { kind, .. } => fail bdownloader.sites.broken_off(kind),
+        http.ClientError.Request { kind, .. } => fail downloader.sites.broken_off(kind),
         http.ClientError.Response { status, .. } => fail .Failed { message: "the answer couldn\'t be read (status $status)" },
         std.sys.IoError { kind, .. } => fail .Failed { message: "can't write the file: ${std.text.show(kind)}" },
         _ => ?,

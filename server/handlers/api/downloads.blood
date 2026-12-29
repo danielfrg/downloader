@@ -1,4 +1,4 @@
-namespace bdownloader.handlers.api.downloads
+namespace downloader.handlers.api.downloads
 
 @derive(std.Json, Eq, Show)
 pub struct NewLinks {
@@ -23,33 +23,33 @@ pub struct Choice {
     files: Vec<i64>,
 }
 
-pub fn index() -> Vec<bdownloader.downloads.Package> needs { bdownloader.services.Downloads } fails { http.Answered } {
-    bdownloader.services.Downloads.list() catch { e => fail bdownloader.handlers.answered(e) }
+pub fn index() -> Vec<downloader.downloads.Package> needs { downloader.services.Downloads } fails { http.Answered } {
+    downloader.services.Downloads.list() catch { e => fail downloader.handlers.answered(e) }
 }
 
 /// Returns only what was added.
-pub fn store(input: NewLinks) -> Vec<bdownloader.downloads.Package>
-    needs { bdownloader.services.Downloads } fails { http.Answered } {
-    let ids = bdownloader.services.Downloads.add(input.links, input.folder, input.start) catch { e => fail bdownloader.handlers.answered(e) }
+pub fn store(input: NewLinks) -> Vec<downloader.downloads.Package>
+    needs { downloader.services.Downloads } fails { http.Answered } {
+    let ids = downloader.services.Downloads.add(input.links, input.folder, input.start) catch { e => fail downloader.handlers.answered(e) }
     index()?.filter({ p => ids.contains(p.id) })
 }
 
-pub fn give(id: i64, input: GivenLinks) needs { bdownloader.services.Downloads } fails { http.Answered } {
-    bdownloader.services.Downloads.give(id, input.links, input.name) catch { e => fail bdownloader.handlers.answered(e) }
+pub fn give(id: i64, input: GivenLinks) needs { downloader.services.Downloads } fails { http.Answered } {
+    downloader.services.Downloads.give(id, input.links, input.name) catch { e => fail downloader.handlers.answered(e) }
 }
 
-pub fn choose(id: i64, input: Choice) needs { bdownloader.services.Downloads } fails { http.Answered } {
-    bdownloader.services.Downloads.choose(id, input.files) catch { e => fail bdownloader.handlers.answered(e) }
+pub fn choose(id: i64, input: Choice) needs { downloader.services.Downloads } fails { http.Answered } {
+    downloader.services.Downloads.choose(id, input.files) catch { e => fail downloader.handlers.answered(e) }
 }
 
-pub fn check(id: i64) needs { bdownloader.services.Downloads } fails { http.Answered } {
-    bdownloader.services.Downloads.check(id) catch { e => fail bdownloader.handlers.answered(e) }
+pub fn check(id: i64) needs { downloader.services.Downloads } fails { http.Answered } {
+    downloader.services.Downloads.check(id) catch { e => fail downloader.handlers.answered(e) }
 }
 
-pub fn destroy(id: i64) needs { bdownloader.services.Downloads } fails { http.Answered } {
-    bdownloader.services.Downloads.remove(id) catch { e => fail bdownloader.handlers.answered(e) }
+pub fn destroy(id: i64) needs { downloader.services.Downloads } fails { http.Answered } {
+    downloader.services.Downloads.remove(id) catch { e => fail downloader.handlers.answered(e) }
 }
 
-pub fn retry(file: i64) needs { bdownloader.services.Downloads } fails { http.Answered } {
-    bdownloader.services.Downloads.retry(file) catch { e => fail bdownloader.handlers.answered(e) }
+pub fn retry(file: i64) needs { downloader.services.Downloads } fails { http.Answered } {
+    downloader.services.Downloads.retry(file) catch { e => fail downloader.handlers.answered(e) }
 }

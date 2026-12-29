@@ -1,4 +1,4 @@
-namespace bdownloader.downloads
+namespace downloader.downloads
 
 /// A file to download.
 @derive(sql.Row, Eq, Show)
@@ -38,7 +38,7 @@ pub fn finish(job: Job, path: str) needs { sql.Db, std.sys.Clock } fails { sql.E
 }
 
 /// A file isn't there: it is tried again later, or not.
-pub fn give_back(job: Job, error: bdownloader.sites.Error) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn give_back(job: Job, error: downloader.sites.Error) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let next = after(error, job.attempts)
     let status = if next.is_over { "failed" } else { "queued" }
     let retry_at = now_ms() + next.wait_ms

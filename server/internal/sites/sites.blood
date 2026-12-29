@@ -1,5 +1,5 @@
 /// What every site has in common. A site turns a link into files, and downloads each of them.
-namespace bdownloader.sites
+namespace downloader.sites
 
 /// A file on a site.
 @derive(Eq, Show)

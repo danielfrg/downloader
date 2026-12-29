@@ -1,4 +1,4 @@
-namespace bdownloader.filecrypt
+namespace downloader.filecrypt
 
 test "links to containers are read" {
     let container = "https://filecrypt.cc/Container/ABCDEF0123.html"

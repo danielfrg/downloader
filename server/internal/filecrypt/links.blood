@@ -1,6 +1,6 @@
 /// Filecrypt (https://filecrypt.cc). It has no files, only pages with links to other sites, behind a captcha.
 /// A person opens those in a browser: nothing here asks Filecrypt for anything.
-namespace bdownloader.filecrypt
+namespace downloader.filecrypt
 
 const MAX_ID: u64 = 32
 

@@ -1,4 +1,4 @@
-namespace bdownloader.mega
+namespace downloader.mega
 
 /// AES-128 (FIPS 197), a block at a time. `std.crypto` has AES only inside GCM, which Mega doesn't use.
 ///

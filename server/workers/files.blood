@@ -1,11 +1,11 @@
-namespace bdownloader.workers.files
+namespace downloader.workers.files
 
 /// How many files are downloaded at once. The others wait.
 pub const AT_ONCE: u64 = 2
 
 /// Downloads the files on the list to `dir`, one after the other. Runs until the app stops.
 pub fn serve(dir: str)
-    needs { sql.Db, bdownloader.services.Sites, bdownloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         let is_idle = try { !work(dir)? } catch { e => {
             std.sys.Stdio.eprintln("files: the database can't be used: ${std.text.show(e)}")
@@ -17,22 +17,22 @@ pub fn serve(dir: str)
 
 /// Downloads one file. False when there is none.
 pub fn work(dir: str) -> bool
-    needs { sql.Db, bdownloader.services.Sites, bdownloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { sql.Error } {
-    let job = bdownloader.downloads.take()? ?? return false
-    bdownloader.services.Progress.start(job.id)
-    defer bdownloader.services.Progress.end(job.id)
-    let part = bdownloader.downloads.part_path(dir, job.id)
+    let job = downloader.downloads.take()? ?? return false
+    downloader.services.Progress.start(job.id)
+    defer downloader.services.Progress.end(job.id)
+    let part = downloader.downloads.part_path(dir, job.id)
     // It could be removed before `Progress` knew about it.
-    if !bdownloader.downloads.is_wanted(job.id)? { return true }
+    if !downloader.downloads.is_wanted(job.id)? { return true }
     let result = try download(job, part, dir)
     match result {
-        .Ok(path) => bdownloader.downloads.finish(job, path)?,
+        .Ok(path) => downloader.downloads.finish(job, path)?,
         .Err(error) => {
-            bdownloader.downloads.give_back(job, error)?
+            downloader.downloads.give_back(job, error)?
             if error == .Stopped {
                 // The app stops, or the file was removed: then its part goes too.
-                if !bdownloader.downloads.is_on_list(job.id)? { let _ = try std.sys.Fs.remove(part) }
+                if !downloader.downloads.is_on_list(job.id)? { let _ = try std.sys.Fs.remove(part) }
             } else {
                 std.sys.Stdio.eprintln("${job.name}: ${std.text.show(error)}")
             }
@@ -42,12 +42,12 @@ pub fn work(dir: str) -> bool
 }
 
 /// Downloads a file, and returns where it is.
-fn download(job: bdownloader.downloads.Job, part: str, dir: str) -> str
-    needs { bdownloader.services.Sites, std.sys.Fs }
-    fails { bdownloader.sites.Error } {
+fn download(job: downloader.downloads.Job, part: str, dir: str) -> str
+    needs { downloader.services.Sites, std.sys.Fs }
+    fails { downloader.sites.Error } {
     std.sys.Fs.make_dir_all("$dir/.incomplete") catch { e => fail .Failed { message: disk(e) } }
-    bdownloader.services.Sites.fetch(job.site, job.source, part, job.id)?
-    bdownloader.downloads.put(part, dir, job.folder, job.name) catch { e => fail .Failed { message: disk(e) } }
+    downloader.services.Sites.fetch(job.site, job.source, part, job.id)?
+    downloader.downloads.put(part, dir, job.folder, job.name) catch { e => fail .Failed { message: disk(e) } }
 }
 
 fn disk(error: std.sys.IoError) -> str { "can't write the file: ${std.text.show(error.kind)}" }

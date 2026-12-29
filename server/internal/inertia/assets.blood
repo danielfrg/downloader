@@ -1,4 +1,4 @@
-namespace bdownloader.inertia
+namespace downloader.inertia
 
 /// The frontend a page loads.
 pub struct Frontend {

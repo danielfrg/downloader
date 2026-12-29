@@ -1,5 +1,5 @@
-namespace bdownloader.handlers.api.status
+namespace downloader.handlers.api.status
 
-pub fn show() -> bdownloader.services.AppStatus needs { bdownloader.services.Status } {
-    bdownloader.services.Status.current()
+pub fn show() -> downloader.services.AppStatus needs { downloader.services.Status } {
+    downloader.services.Status.current()
 }

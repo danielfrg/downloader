@@ -1,29 +1,29 @@
-namespace bdownloader.services
+namespace downloader.services
 
 /// The downloads, for the handlers.
 pub service Downloads {
     /// Everything, newest first.
-    fn list() -> Vec<bdownloader.downloads.Package> fails { bdownloader.downloads.Error }
+    fn list() -> Vec<downloader.downloads.Package> fails { downloader.downloads.Error }
     /// Adds links, or looks again at the ones that are there, and returns their ids. Nothing is downloaded
     /// until `choose`, or with `start` everything that is new is. All of the links are added, or none.
     /// Their files go in `folder`, or without one in a folder called like the site's. Containers wait until they
     /// are given their links, and then someone always has to choose.
-    fn add(links: [str], folder: str, start: bool) -> Vec<i64> fails { bdownloader.downloads.Error }
+    fn add(links: [str], folder: str, start: bool) -> Vec<i64> fails { downloader.downloads.Error }
     /// Gives a container called `name` the links on its page. The ones that no site has are skipped.
-    fn give(package: i64, links: [str], name: str) fails { bdownloader.downloads.Error }
+    fn give(package: i64, links: [str], name: str) fails { downloader.downloads.Error }
     /// Downloads these files of a package, and not the others.
-    fn choose(package: i64, files: [i64]) fails { bdownloader.downloads.Error }
+    fn choose(package: i64, files: [i64]) fails { downloader.downloads.Error }
     /// Looks whether a package has new files, to choose from.
-    fn check(package: i64) fails { bdownloader.downloads.Error }
+    fn check(package: i64) fails { downloader.downloads.Error }
     /// Takes a package off the list. Its downloaded files stay.
-    fn remove(package: i64) fails { bdownloader.downloads.Error }
+    fn remove(package: i64) fails { downloader.downloads.Error }
     /// Downloads a file now, or again.
-    fn retry(file: i64) fails { bdownloader.downloads.Error }
+    fn retry(file: i64) fails { downloader.downloads.Error }
 }
 
 pub layer Downloads.Live(dir: str): Downloads needs { sql.Db, Sites, Progress, std.sys.Fs } {
-    fn list() -> Vec<bdownloader.downloads.Package> fails { bdownloader.downloads.Error } {
-        let packages = bdownloader.downloads.list() catch { e => fail storage(e) }
+    fn list() -> Vec<downloader.downloads.Package> fails { downloader.downloads.Error } {
+        let packages = downloader.downloads.list() catch { e => fail storage(e) }
         for running in Progress.list() {
             for p in 0..packages.len() {
                 for f in 0..packages[p].files.len() {
@@ -35,52 +35,52 @@ pub layer Downloads.Live(dir: str): Downloads needs { sql.Db, Sites, Progress, s
         }
         packages
     }
-    fn add(links: [str], folder: str, start: bool) -> Vec<i64> fails { bdownloader.downloads.Error } {
-        if !folder.is_empty() && !bdownloader.downloads.is_folder(folder) { fail .BadFolder { folder: folder.clone() } }
+    fn add(links: [str], folder: str, start: bool) -> Vec<i64> fails { downloader.downloads.Error } {
+        if !folder.is_empty() && !downloader.downloads.is_folder(folder) { fail .BadFolder { folder: folder.clone() } }
         let clean: Vec<str> = []
         for link in links { clean.push(Sites.clean(link) ?? fail .Unsupported { link: link.clone() }) }
         let ids: Vec<i64> = []
         for link in clean {
             let id = if Sites.is_container(link) {
-                bdownloader.downloads.add_container(link, folder) catch { e => fail storage(e) }
+                downloader.downloads.add_container(link, folder) catch { e => fail storage(e) }
             } else {
-                bdownloader.downloads.add(link, folder, start) catch { e => fail storage(e) }
+                downloader.downloads.add(link, folder, start) catch { e => fail storage(e) }
             }
             ids.push(id)
         }
         ids
     }
-    fn give(package: i64, links: [str], name: str) fails { bdownloader.downloads.Error } {
+    fn give(package: i64, links: [str], name: str) fails { downloader.downloads.Error } {
         let good: Vec<str> = []
         for link in links {
             if Sites.clean(link) is .Some(clean) && !Sites.is_container(clean) { good.push(clean.clone()) }
         }
         let skipped = links.len().to_i64() - good.len().to_i64()
-        if bdownloader.downloads.give(package, good, skipped, name) catch { e => fail storage(e) } { return }
-        if bdownloader.downloads.is_there(package) catch { e => fail storage(e) } { fail .NotContainer }
+        if downloader.downloads.give(package, good, skipped, name) catch { e => fail storage(e) } { return }
+        if downloader.downloads.is_there(package) catch { e => fail storage(e) } { fail .NotContainer }
         fail .NotFound
     }
-    fn choose(package: i64, files: [i64]) fails { bdownloader.downloads.Error } {
-        let is_there = bdownloader.downloads.choose(package, files) catch { e => fail storage(e) }
+    fn choose(package: i64, files: [i64]) fails { downloader.downloads.Error } {
+        let is_there = downloader.downloads.choose(package, files) catch { e => fail storage(e) }
         if !is_there { fail .NotFound }
     }
-    fn check(package: i64) fails { bdownloader.downloads.Error } {
-        let is_there = bdownloader.downloads.check(package) catch { e => fail storage(e) }
+    fn check(package: i64) fails { downloader.downloads.Error } {
+        let is_there = downloader.downloads.check(package) catch { e => fail storage(e) }
         if !is_there { fail .NotFound }
     }
-    fn remove(package: i64) fails { bdownloader.downloads.Error } {
-        let is_there = bdownloader.downloads.is_there(package) catch { e => fail storage(e) }
+    fn remove(package: i64) fails { downloader.downloads.Error } {
+        let is_there = downloader.downloads.is_there(package) catch { e => fail storage(e) }
         if !is_there { fail .NotFound }
-        for file in bdownloader.downloads.remove(package) catch { e => fail storage(e) } {
+        for file in downloader.downloads.remove(package) catch { e => fail storage(e) } {
             // Whoever downloads it stops, and cleans up as well.
             Progress.stop(file)
-            let _ = try std.sys.Fs.remove(bdownloader.downloads.part_path(dir, file))
+            let _ = try std.sys.Fs.remove(downloader.downloads.part_path(dir, file))
         }
     }
-    fn retry(file: i64) fails { bdownloader.downloads.Error } {
-        let is_there = bdownloader.downloads.retry(file) catch { e => fail storage(e) }
+    fn retry(file: i64) fails { downloader.downloads.Error } {
+        let is_there = downloader.downloads.retry(file) catch { e => fail storage(e) }
         if !is_there { fail .NotFound }
     }
 }
 
-fn storage(error: sql.Error) -> bdownloader.downloads.Error { .Storage { message: std.text.show(error) } }
+fn storage(error: sql.Error) -> downloader.downloads.Error { .Storage { message: std.text.show(error) } }

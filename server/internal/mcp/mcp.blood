@@ -1,6 +1,6 @@
 /// The server side of MCP (https://modelcontextprotocol.io), without sessions: a JSON-RPC message goes
 /// in and its answer comes out. What the tools are and do is up to `Tools`.
-namespace bdownloader.mcp
+namespace downloader.mcp
 
 const NEWEST_PROTOCOL: str = "2025-11-25"
 

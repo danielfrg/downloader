@@ -1,4 +1,4 @@
-namespace bdownloader.handlers.health
+namespace downloader.handlers.health
 
 /// Says the server is up.
 pub fn show() -> str { "ok" }

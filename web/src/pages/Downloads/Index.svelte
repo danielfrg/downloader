@@ -116,7 +116,7 @@
 <Layout>
   <div class="app">
     <header>
-      <h1>bdownloader</h1>
+      <h1>downloader</h1>
       <div class="tools">
         <Button data-variant="solid" data-size="sm" onclick={add}><Plus size={16} aria-hidden="true" /> Add links</Button>
         <Button

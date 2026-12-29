@@ -1,4 +1,4 @@
-namespace bdownloader.downloads
+namespace downloader.downloads
 
 /// A failed file is tried this often on its own, waiting longer each time.
 const MAX_ATTEMPTS: i64 = 5
@@ -159,7 +159,7 @@ struct PlaceRow { name: str, folder: str, container: bool }
 struct LinkRow { link: str }
 
 /// What a site said is behind a link.
-pub struct Found { site: str, listing: bdownloader.sites.Listing }
+pub struct Found { site: str, listing: downloader.sites.Listing }
 
 /// A link to look at.
 @derive(sql.Row, Eq, Show)
@@ -216,7 +216,7 @@ pub fn listed(package: Unlisted, found: [Found], gone: i64) needs { sql.Db } fai
 }
 
 /// The site didn't say what is behind a link.
-pub fn not_listed(package: Unlisted, error: bdownloader.sites.Error) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn not_listed(package: Unlisted, error: downloader.sites.Error) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let next = after(error, package.attempts)
     let state = if next.is_over { "failed" } else { "listing" }
     let retry_at = now_ms() + next.wait_ms
@@ -229,7 +229,7 @@ pub fn not_listed(package: Unlisted, error: bdownloader.sites.Error) needs { sql
 /// What happens after something went wrong.
 struct Next { is_over: bool, message: str, attempts: i64, wait_ms: i64 }
 
-fn after(error: bdownloader.sites.Error, attempts: i64) -> Next {
+fn after(error: downloader.sites.Error, attempts: i64) -> Next {
     match error {
         .Broken { message } => Next { is_over: true, message: message.clone(), attempts, wait_ms: 0 },
         .Failed { message } => Next {

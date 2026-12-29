@@ -1,4 +1,4 @@
-namespace bdownloader.routes
+namespace downloader.routes
 
 /// Everything a browser asks for: the pages, rendered with Inertia, and the frontend's files. Also
 /// where the JSON API and MCP are.

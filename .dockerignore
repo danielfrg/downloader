@@ -2,7 +2,7 @@
 *
 !server
 !web
-server/bdownloader
+server/downloader
 web/dist
 **/.blood
 **/node_modules

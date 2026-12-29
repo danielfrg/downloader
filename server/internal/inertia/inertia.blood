@@ -3,7 +3,7 @@
 /// A page is the name of a Svelte component and its props. The first visit gets an HTML document
 /// with the page inside. After that Inertia asks for the next page with an `X-Inertia` header, and
 /// gets only the JSON.
-namespace bdownloader.inertia
+namespace downloader.inertia
 
 /// What the browser needs to show a page.
 @derive(std.Json)
@@ -53,7 +53,7 @@ fn document(page: str, tags: str) -> http.SafeHtml {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bdownloader</title>
+<title>downloader</title>
 <script>
 // The color scheme saved by the theme toggle, before anything is drawn.
 try { document.documentElement.dataset.colorScheme = localStorage.getItem("color-scheme") ?? "system" } catch {}

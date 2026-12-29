@@ -1,11 +1,11 @@
-namespace bdownloader.mega
+namespace downloader.mega
 
 /// What Mega calls attributes: only the name is used.
 @derive(std.Json)
 struct Attributes { n: str }
 
 /// The name of a file or folder, from its encrypted attributes.
-fn read_name(attributes: str, key: Block) -> str fails { bdownloader.sites.Error } {
+fn read_name(attributes: str, key: Block) -> str fails { downloader.sites.Error } {
     let bytes = decode(attributes)?
     let aes = Aes.new(key)
     let before = ZERO
@@ -24,7 +24,7 @@ fn read_name(attributes: str, key: Block) -> str fails { bdownloader.sites.Error
 }
 
 /// Decrypts a key in a folder, with the folder's own.
-fn read_key(text: str, folder_key: Block) -> Vec<u8> fails { bdownloader.sites.Error } {
+fn read_key(text: str, folder_key: Block) -> Vec<u8> fails { downloader.sites.Error } {
     let bytes = decode(text)?
     let aes = Aes.new(folder_key)
     let at = 0u64
@@ -36,6 +36,6 @@ fn read_key(text: str, folder_key: Block) -> Vec<u8> fails { bdownloader.sites.E
 }
 
 /// Mega's Base64: for URLs, without padding.
-fn decode(text: str) -> Vec<u8> fails { bdownloader.sites.Error } {
+fn decode(text: str) -> Vec<u8> fails { downloader.sites.Error } {
     std.enc.base64_decode_vec(text.replace("=", ""), .UrlNoPad) ?? fail .Broken { message: "a key or name isn't complete" }
 }

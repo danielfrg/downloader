@@ -1,10 +1,10 @@
-namespace bdownloader.mega
+namespace downloader.mega
 
 /// What a file is encrypted and checked with: the 32 bytes at the end of its link, taken apart.
 @derive(Copy, Eq, Show)
 struct FileKey { aes: Block, nonce_a: u32, nonce_b: u32, check_a: u32, check_b: u32 }
 
-fn FileKey.from_bytes(bytes: [u8]) -> FileKey fails { bdownloader.sites.Error } {
+fn FileKey.from_bytes(bytes: [u8]) -> FileKey fails { downloader.sites.Error } {
     if bytes.len() != 32 { fail .Broken { message: "the key in the link isn't complete" } }
     let (x, y) = (Block.load(bytes, 0), Block.load(bytes, 16))
     FileKey { aes: x.xor(y), nonce_a: y.a, nonce_b: y.b, check_a: y.c, check_b: y.d }

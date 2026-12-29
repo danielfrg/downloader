@@ -1,5 +1,5 @@
 /// Mega (https://mega.nz). Everything there is encrypted, and the key is only in the link.
-namespace bdownloader.mega
+namespace downloader.mega
 
 const API: str = "https://g.api.mega.co.nz/cs"
 /// A folder with a hundred thousand files is about this big.
@@ -9,11 +9,11 @@ const WAIT_SECONDS: u64 = 900
 
 /// Asks Mega something. `folder` is the shared folder it is about, if any.
 pub service Api {
-    fn ask(folder: str, question: str) -> str fails { bdownloader.sites.Error }
+    fn ask(folder: str, question: str) -> str fails { downloader.sites.Error }
 }
 
 pub layer Api.Live: Api needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    fn ask(folder: str, question: str) -> str fails { bdownloader.sites.Error } {
+    fn ask(folder: str, question: str) -> str fails { downloader.sites.Error } {
         let url = if folder.is_empty() { API.clone() } else { "$API?n=$folder" }
         let request = http.ClientRequest.post(url).with_json_body("[$question]")
         try {
@@ -25,7 +25,7 @@ pub layer Api.Live: Api needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.
                 status => fail .Failed { message: "Mega answered with status $status" },
             }
         } catch {
-            http.ClientError.Request { kind, .. } => fail bdownloader.sites.broken_off(kind),
+            http.ClientError.Request { kind, .. } => fail downloader.sites.broken_off(kind),
             http.ClientError.Response { status, .. } => fail .Failed { message: "the answer couldn\'t be read (status $status)" },
             _ => ?,
         }
@@ -33,7 +33,7 @@ pub layer Api.Live: Api needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.
 }
 
 /// The object Mega answers with.
-fn ask(folder: str, question: str) -> std.json.Value needs { Api } fails { bdownloader.sites.Error } {
+fn ask(folder: str, question: str) -> std.json.Value needs { Api } fails { downloader.sites.Error } {
     let text = Api.ask(folder, question)?
     let answer = std.json.decode<std.json.Value>(text) ?? fail .Failed { message: "Mega sent something that isn't JSON" }
     // One answer for each question, or only a number when it didn't look at them.
@@ -44,7 +44,7 @@ fn ask(folder: str, question: str) -> std.json.Value needs { Api } fails { bdown
 }
 
 /// See https://mega.io/doc for what the numbers mean.
-fn explain(code: i64) -> bdownloader.sites.Error {
+fn explain(code: i64) -> downloader.sites.Error {
     match code {
         -9 => .Broken { message: "it isn't on Mega anymore" },
         -11 => .Broken { message: "Mega doesn't give access to it" },

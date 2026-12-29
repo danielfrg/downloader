@@ -1,10 +1,10 @@
-namespace bdownloader.handlers.assets
+namespace downloader.handlers.assets
 
 /// A file of the built frontend. Its name changes with its contents, so browsers can keep it.
-pub fn show(file: str) -> http.Response needs { bdownloader.services.WebFiles, std.sys.Fs } fails { std.NotFound } {
+pub fn show(file: str) -> http.Response needs { downloader.services.WebFiles, std.sys.Fs } fails { std.NotFound } {
     // The files are all in one folder: a name that could lead out of it is refused.
     if !is_plain_name(file) { fail std.NotFound {} }
-    let bytes = std.sys.Fs.read("${bdownloader.services.WebFiles.dir()}/assets/$file") ?? fail std.NotFound {}
+    let bytes = std.sys.Fs.read("${downloader.services.WebFiles.dir()}/assets/$file") ?? fail std.NotFound {}
     http.Response.bytes(200, move bytes)
         .with_content_type(std.mime.from_path(file) ?? "application/octet-stream")
         .with_header("Cache-Control", "public, max-age=31536000, immutable")

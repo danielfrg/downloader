@@ -1,4 +1,4 @@
-namespace bdownloader.inertia
+namespace downloader.inertia
 
 @derive(std.Json)
 struct Greeting { text: str }

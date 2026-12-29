@@ -1,4 +1,4 @@
-namespace bdownloader.mega
+namespace downloader.mega
 
 /// A link to something on Mega.
 @derive(Eq, Show)

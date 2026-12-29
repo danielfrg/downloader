@@ -1,7 +1,7 @@
 # Blood
 .blood/
 *.o
-/server/bdownloader
+/server/downloader
 
 .DS_Store
 

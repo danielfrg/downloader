@@ -47,7 +47,7 @@ async function decrypt(crypted: string, jk: string): Promise<string> {
   const hex = /return\s*\(?\s*["']([0-9a-f]{32})["']/i.exec(jk)?.[1];
   if (!hex) throw new Error("Click'n'Load sent a key that can't be read");
   // Browsers have no AES on pages without HTTPS, except on this computer.
-  if (!crypto.subtle) throw new Error("Click'n'Load needs bdownloader to be opened with HTTPS");
+  if (!crypto.subtle) throw new Error("Click'n'Load needs downloader to be opened with HTTPS");
   try {
     const bytes = Uint8Array.from(hex.match(/../g)!, (pair) => parseInt(pair, 16));
     const data = Uint8Array.from(atob(crypted.replace(/ /g, "+")), (c) => c.charCodeAt(0));

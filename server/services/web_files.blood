@@ -1,4 +1,4 @@
-namespace bdownloader.services
+namespace downloader.services
 
 /// Where the built frontend is.
 pub service WebFiles {

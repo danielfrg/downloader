@@ -1,4 +1,4 @@
-namespace bdownloader.mcp
+namespace downloader.mcp
 
 /// One tool, which returns its arguments.
 layer Echo: Tools {

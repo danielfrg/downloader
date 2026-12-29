@@ -1,6 +1,6 @@
 /// The list of downloads: what was added, what still has to be downloaded, and what was downloaded
 /// already. It is in the database, so it is still there after a restart.
-namespace bdownloader.downloads
+namespace downloader.downloads
 
 /// A link that was added, with its files.
 @derive(std.Json, Eq, Show)

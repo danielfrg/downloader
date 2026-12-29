@@ -1,7 +1,7 @@
-namespace bdownloader.workers.links
+namespace downloader.workers.links
 
 /// Asks the sites what is behind the links that were added. Runs until the app stops.
-pub fn serve() needs { sql.Db, bdownloader.services.Sites, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve() needs { sql.Db, downloader.services.Sites, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         let is_idle = try { !work()? } catch { e => {
             std.sys.Stdio.eprintln("links: the database can't be used: ${std.text.show(e)}")
@@ -12,15 +12,15 @@ pub fn serve() needs { sql.Db, bdownloader.services.Sites, std.sys.Clock, std.sy
 }
 
 /// Looks at one package. False when there is none.
-pub fn work() -> bool needs { sql.Db, bdownloader.services.Sites, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
-    let package = bdownloader.downloads.next_unlisted()? ?? return false
-    let links = bdownloader.downloads.links_of(package)?
-    let found: Vec<bdownloader.downloads.Found> = []
+pub fn work() -> bool needs { sql.Db, downloader.services.Sites, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let package = downloader.downloads.next_unlisted()? ?? return false
+    let links = downloader.downloads.links_of(package)?
+    let found: Vec<downloader.downloads.Found> = []
     let gone = 0i64
     for link in links {
-        let result = try bdownloader.services.Sites.list(link)
+        let result = try downloader.services.Sites.list(link)
         match result {
-            .Ok(listing) => found.push(bdownloader.downloads.Found { site: bdownloader.services.Sites.site(link), listing: listing.clone() }),
+            .Ok(listing) => found.push(downloader.downloads.Found { site: downloader.services.Sites.site(link), listing: listing.clone() }),
             // The other links can still be good.
             .Err(.Broken { .. }) if links.len() > 1 => { gone += 1 }
             .Err(error) => {
@@ -32,14 +32,14 @@ pub fn work() -> bool needs { sql.Db, bdownloader.services.Sites, std.sys.Clock,
     if found.is_empty() {
         not_listed(package, .Broken { message: "nothing is behind its links any more" })?
     } else {
-        bdownloader.downloads.listed(package, found, gone)?
+        downloader.downloads.listed(package, found, gone)?
     }
     true
 }
 
-fn not_listed(package: bdownloader.downloads.Unlisted, error: bdownloader.sites.Error)
+fn not_listed(package: downloader.downloads.Unlisted, error: downloader.sites.Error)
     needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
     // Without the link, because it has the key.
     std.sys.Stdio.eprintln("package ${package.id}: ${std.text.show(error)}")
-    bdownloader.downloads.not_listed(package, error)?
+    downloader.downloads.not_listed(package, error)?
 }

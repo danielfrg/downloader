@@ -14,7 +14,7 @@ dev port="8090":
     trap 'exit 0' INT TERM
     (cd web && exec node_modules/.bin/vite --clearScreen false --logLevel warn) &
     cd server
-    BDOWNLOADER_PORT={{port}} BDOWNLOADER_VITE=http://localhost:5190 \
+    DOWNLOADER_PORT={{port}} DOWNLOADER_VITE=http://localhost:5190 \
         watchexec --restart --exts blood -- blood run &
     # Stop both when one stops.
     while [ "$(jobs -pr | wc -l)" -eq 2 ]; do sleep 0.5; done
@@ -30,7 +30,7 @@ check:
     cd server && blood lint
     cd web && pnpm check
 
-# Build the web client (web/dist) and the server (server/bdownloader)
+# Build the web client (web/dist) and the server (server/downloader)
 build:
     cd web && pnpm build
-    cd server && blood build -o bdownloader
+    cd server && blood build -o downloader

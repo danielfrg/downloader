@@ -1,5 +1,5 @@
 /// The keys and encrypted bytes were made with OpenSSL.
-namespace bdownloader.mega
+namespace downloader.mega
 
 test "AES gives what the standard says, and takes it back" {
     let key: Vec<u8> = [i.to_u8() for i in 0u64..16]
@@ -13,7 +13,7 @@ test "AES gives what the standard says, and takes it back" {
 fn sample(size: u64) -> Vec<u8> { [((i * 7 + i / 251) % 256).to_u8() for i in 0..size] }
 
 /// Whether a sample of `size` bytes is right with `key`, in pieces of `step`.
-fn check(size: u64, key: str, step: u64, last: [u8]) -> bool fails { bdownloader.sites.Error } {
+fn check(size: u64, key: str, step: u64, last: [u8]) -> bool fails { downloader.sites.Error } {
     let key = FileKey.from_bytes(decode(key)?)?
     let bytes = sample(size)
     // Encrypting is the same as decrypting.
@@ -71,7 +71,7 @@ const FILE_KEY: str = "uv49EaaFJBaiKAGXkz8rGgz7_H28EHUsetYRBI5CCBc"
 
 /// A folder with a file, and one in another folder.
 layer FakeApi: Api {
-    fn ask(_folder: str, question: str) -> str fails { bdownloader.sites.Error } {
+    fn ask(_folder: str, question: str) -> str fails { downloader.sites.Error } {
         if question.contains("gone") { return "[-9]" }
         if question.contains("\"a\":\"g\"") { return "[{\"s\":40,\"at\":\"$NAME\"}]" }
         """

@@ -1,4 +1,4 @@
-namespace bdownloader.mega
+namespace downloader.mega
 
 /// What is needed to download a file later: `RemoteFile.source`.
 @derive(std.Json, Eq, Show)
@@ -17,24 +17,24 @@ struct Node { id: str, parent: str, is_file: bool, name: str, size: u64, key: st
 const MAX_DEPTH: u64 = 64
 
 /// The files behind a link.
-pub fn list(link: str) -> bdownloader.sites.Listing needs { Api } fails { bdownloader.sites.Error } {
+pub fn list(link: str) -> downloader.sites.Listing needs { Api } fails { downloader.sites.Error } {
     let link = Link.parse(link) ?? fail .Broken { message: "this isn't a link to a file or folder on Mega" }
     if link.is_folder { list_folder(link)? } else { list_file(link)? }
 }
 
-fn list_file(link: Link) -> bdownloader.sites.Listing needs { Api } fails { bdownloader.sites.Error } {
+fn list_file(link: Link) -> downloader.sites.Listing needs { Api } fails { downloader.sites.Error } {
     let key = FileKey.from_bytes(decode(link.key)?)?
     // Without `g`, this doesn't count as a download.
     let answer = ask("", "{\"a\":\"g\",\"p\":\"${link.id}\"}")?
     let name = read_name(text(answer, "at"), key.aes)?
-    let file = bdownloader.sites.RemoteFile {
+    let file = downloader.sites.RemoteFile {
         id: link.id.clone(), name: name.clone(), folder: "", size: size_of(answer),
         source: std.json.encode(Source { folder: "", id: link.id.clone(), key: link.key.clone() }),
     }
-    bdownloader.sites.Listing { name, files: [file] }
+    downloader.sites.Listing { name, files: [file] }
 }
 
-fn list_folder(link: Link) -> bdownloader.sites.Listing needs { Api } fails { bdownloader.sites.Error } {
+fn list_folder(link: Link) -> downloader.sites.Listing needs { Api } fails { downloader.sites.Error } {
     let folder_key = decode(link.key)?
     if folder_key.len() != 16 { fail .Broken { message: "the key in the link isn't complete" } }
     let answer = ask(link.id, "{\"a\":\"f\",\"c\":1,\"r\":1,\"ca\":1}")?
@@ -53,16 +53,16 @@ fn list_folder(link: Link) -> bdownloader.sites.Listing needs { Api } fails { bd
 
     let top = link.inside ?? root
     let start = places.get_cloned(top) ?? fail .Broken { message: "it isn't in that folder on Mega" }
-    let files: Vec<bdownloader.sites.RemoteFile> = []
+    let files: Vec<downloader.sites.RemoteFile> = []
     for node in nodes {
         if !node.is_file { continue }
         let folder = path_below(node, top, nodes, places) ?? continue
-        files.push(bdownloader.sites.RemoteFile {
+        files.push(downloader.sites.RemoteFile {
             id: node.id.clone(), name: node.name.clone(), folder: in_folder(nodes[start], folder), size: node.size,
             source: std.json.encode(Source { folder: link.id.clone(), id: node.id.clone(), key: node.key.clone() }),
         })
     }
-    bdownloader.sites.Listing { name: nodes[start].name.clone(), files }
+    downloader.sites.Listing { name: nodes[start].name.clone(), files }
 }
 
 /// `below` in the folder that the link is to. The link can also be to a file in a folder: that is in none.

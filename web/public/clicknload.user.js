@@ -1,19 +1,19 @@
 // ==UserScript==
-// @name         bdownloader Click'n'Load
-// @namespace    bdownloader
+// @name         downloader Click'n'Load
+// @namespace    downloader
 // @version      1.0
-// @description  Sends Click'n'Load buttons to bdownloader, which asks before it downloads anything.
+// @description  Sends Click'n'Load buttons to downloader, which asks before it downloads anything.
 // @match        *://*/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
 
 // Click'n'Load buttons send their links to a download manager on this computer, at port 9666. This sends
-// them to bdownloader instead, in a new tab. Nothing else on a page is read or changed.
+// them to downloader instead, in a new tab. Nothing else on a page is read or changed.
 (() => {
   "use strict";
 
-  const APP = "https://bdownloader.example.com";
+  const APP = "https://downloader.example.com";
   const FIELDS = ["urls", "crypted", "jk", "package"];
 
   /** Which kind of Click'n'Load an address is, if it is one. */

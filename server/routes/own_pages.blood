@@ -1,4 +1,4 @@
-namespace bdownloader.routes
+namespace downloader.routes
 
 /// There is no login, so a page of another site must not get to change anything here: only our own pages
 /// can, and clients that aren't pages.

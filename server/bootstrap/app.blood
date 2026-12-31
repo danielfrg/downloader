@@ -1,10 +1,10 @@
 namespace downloader.bootstrap
 
 /// The app: the routes, the handlers that answer them and the services the handlers use.
-/// `main` adds what depends on the settings: the database, the downloads folder, the frontend, and optional site credentials.
+/// `main` adds what depends on the settings: the database, the downloads folder and the frontend.
 pub bundle App = {
-    http.Exchange.FromApp, downloader.routes.OwnPages, downloader.routes.Web.App, WebHandlers, ApiHandlers,
-    downloader.handlers.mcp.AppTools, downloader.services.Status.Live, downloader.services.Progress.InMemory,
+    http.Exchange.FromApp, downloader.routes.OwnPages, downloader.routes.Web.Http.App, WebHandlers, ApiHandlers,
+    downloader.services.Status.Live, downloader.services.Progress.InMemory,
     downloader.services.Sites.Live, downloader.sites.Http.Live, downloader.mega.Api.Live, http.tls.Live, http.DnsLookup,
 }
 
@@ -12,14 +12,14 @@ pub bundle App = {
 pub layer WebHandlers: downloader.routes.Web
     needs {
         downloader.routes.Api, downloader.services.Status, downloader.services.Downloads,
-        downloader.services.WebFiles, downloader.inertia.Assets, downloader.mcp.Tools, std.sys.Fs,
+        vial.web.WebFiles, vial.web.Assets, std.sys.Fs,
     } {
     fn downloads(req: http.Request) -> http.Response { downloader.handlers.downloads.index(req) }
-    fn asset(file: str) -> http.Response fails { std.NotFound } { downloader.handlers.assets.show(file)? }
+    fn asset(req: http.Request, file: str) -> http.Response { downloader.handlers.assets.show(req, file) }
     fn click_n_load(req: http.Request) -> http.Response fails { std.NotFound } { downloader.handlers.click_n_load.show(req)? }
     fn health() -> str { downloader.handlers.health.show() }
-    fn mcp(req: http.Request) -> http.Response { downloader.handlers.mcp.store(req) }
-    fn api(mut r: http.At<downloader.routes.Api.Routes>) -> http.Response { downloader.routes.Api.handle(mut r) }
+    fn mcp(req: http.Request, bytes: [u8]) -> http.Response { downloader.handlers.mcp.store(req, bytes) }
+    fn api(mut r: http.At<downloader.routes.Api.Http.Routes>) -> http.Response { downloader.routes.Api.Http.handle(mut r) }
 }
 
 /// Sends each API route to its handler.
@@ -43,11 +43,10 @@ pub layer ApiHandlers: downloader.routes.Api needs { downloader.services.Status,
 }
 
 /// The frontend the pages load: Vite's dev server when `DOWNLOADER_VITE` is set, the built one if not.
-pub fn frontend(settings: downloader.settings.Settings) -> downloader.inertia.Frontend
+pub fn frontend(settings: downloader.settings.Settings) -> vial.web.Frontend
     needs { std.sys.Fs }
-    fails { downloader.inertia.NotBuilt } {
-    if settings.vite is .Some(url) { return downloader.inertia.dev(url) }
-    downloader.inertia.built(settings.web)?
+    fails { vial.web.NotBuilt } {
+    vial.web.load_frontend(settings.web, settings.vite)?
 }
 
 /// Runs the whole app: serves until Ctrl-C, and downloads in the background.
@@ -58,14 +57,15 @@ pub fn run(settings: downloader.settings.Settings)
     }
     fails { std.sys.IoError, http.RouteConflict, sql.Error } {
     // The usual mode needs shared memory, which network storage doesn't have.
-    sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+    vial.sqlite.enable_network_safe_mode()?
     downloader.downloads.start()?
     // Better to not start than to find out later that nothing can be saved.
     std.sys.Fs.make_dir_all(settings.dir)?
 
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: settings.host.bits(), port: settings.port })?
+    let cfg = vial.web.server_config(vial.web.ServerOptions { host: settings.host, port: settings.port })
+    let (server, handle) = http.BoundServer.bind(move cfg)?
     defer handle.release()
     std.sys.Stdio.eprintln("downloader is listening on http://${settings.host}:${settings.port}")
 

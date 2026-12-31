@@ -16,42 +16,24 @@ pub struct Settings {
     dir: str,
     /// `DOWNLOADER_DATABASE`: the file that remembers what was added and downloaded.
     database: str,
-    /// `DOWNLOADER_GDRIVE_API_KEY`: optional Google Drive API v3 key for listing and downloading Drive links.
+    /// `DOWNLOADER_GDRIVE_API_KEY`: optional Google Drive API v3 key; public endpoints are used when unset.
     gdrive_api_key: Option<str>,
 }
 
-/// Something is set to a value that can't be used.
-@derive(Eq, Show)
-pub struct Invalid { message: str }
-
-pub fn load() -> Settings needs { std.sys.Env } fails { Invalid } {
+pub fn load() -> Settings needs { std.sys.Env } fails { vial.web.InvalidSetting } {
     Settings {
-        host: load_host()?,
-        port: load_port()?,
+        host: vial.web.env_host("DOWNLOADER_HOST")?,
+        port: vial.web.env_port("DOWNLOADER_PORT", DEFAULT_PORT)?,
         web: std.sys.Env.var("DOWNLOADER_WEB") ?? "../web/dist",
         vite: std.sys.Env.var("DOWNLOADER_VITE"),
         dir: std.sys.Env.var("DOWNLOADER_DIR") ?? "../data/downloads",
         database: std.sys.Env.var("DOWNLOADER_DATABASE") ?? "../data/downloader.db",
-        gdrive_api_key: load_optional_non_empty("DOWNLOADER_GDRIVE_API_KEY"),
+        gdrive_api_key: load_optional_nonempty("DOWNLOADER_GDRIVE_API_KEY"),
     }
 }
 
-fn load_optional_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.var(name) else { return .None }
-    let trimmed = text.trim().clone()
-    if trimmed.is_empty() { return .None }
-    .Some(trimmed)
-}
-
-/// Only this computer unless it is set, because there is no login.
-fn load_host() -> std.sys.Ipv4Addr needs { std.sys.Env } fails { Invalid } {
-    let .Some(text) = std.sys.Env.var("DOWNLOADER_HOST") else { return std.sys.Ipv4Addr.LOCALHOST }
-    std.sys.Ipv4Addr.parse(text) ?? fail Invalid { message: "DOWNLOADER_HOST is not an address like 0.0.0.0: $text" }
-}
-
-fn load_port() -> u16 needs { std.sys.Env } fails { Invalid } {
-    let .Some(text) = std.sys.Env.var("DOWNLOADER_PORT") else { return DEFAULT_PORT }
-    let port = std.num.parse_u64(text) ?? 0
-    if port == 0 || port > 65535 { fail Invalid { message: "DOWNLOADER_PORT is not a port: $text" } }
-    port.to_u16()
+fn load_optional_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(key) else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }

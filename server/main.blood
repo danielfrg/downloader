@@ -2,16 +2,16 @@ namespace downloader
 
 /// Starts the app. Everything it is made of is put together in `bootstrap/`.
 pub fn main()
-    fails { std.sys.IoError, http.RouteConflict, downloader.settings.Invalid, downloader.inertia.NotBuilt, sql.Error } {
+    fails { std.sys.IoError, http.RouteConflict, vial.web.InvalidSetting, vial.web.NotBuilt, sql.Error } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let settings = downloader.settings.load()?
         let frontend = downloader.bootstrap.frontend(settings)?
         provide {
             downloader.bootstrap.App,
             downloader.gdrive.Config.Static(settings.gdrive_api_key),
-            downloader.services.WebFiles.In(settings.web),
+            vial.web.WebFiles.In(settings.web),
             downloader.services.Downloads.Live(settings.dir),
-            downloader.inertia.Assets.Of(frontend),
+            vial.web.Assets.Of(frontend),
             sql.sqlite.Open(settings.database, .{}),
         } {
             downloader.bootstrap.run(settings)?

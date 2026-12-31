@@ -6,14 +6,15 @@ pub layer OwnPages: http.App needs { http.App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
     fn handle(mut req: http.Request) -> http.Response {
         let is_reading = req.method() == .Get || req.method() == .Head
-        if !is_reading && !is_own_origin(req) { return http.Response.text(403, "pages of other sites can't do this") }
-        http.App.handle(mut req)
+        let response = if !is_reading && vial.web.check_origin_if_present(req).is_err() {
+            http.Response.text(403, "pages of other sites can't do this")
+        } else {
+            http.App.handle(mut req)
+        }
+        vial.web.apply_default_headers(move response, [
+            ("X-Content-Type-Options", "nosniff"),
+            ("X-Frame-Options", "DENY"),
+            ("Content-Security-Policy", "frame-ancestors 'none'"),
+        ])
     }
-}
-
-/// Whether the request comes from a page of this app, or from no page at all.
-fn is_own_origin(req: http.Request) -> bool {
-    let .Some(origin) = req.header("Origin") else { return true }
-    let host = req.header("Host") ?? return false
-    origin == "http://$host" || origin == "https://$host"
 }

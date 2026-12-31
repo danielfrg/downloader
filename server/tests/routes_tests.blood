@@ -1,14 +1,6 @@
 /// Feature tests: requests go through the routes, without a network.
 namespace downloader.tests
 
-layer TestFiles: downloader.services.WebFiles {
-    fn dir() -> str { "/web" }
-}
-
-layer TestAssets: downloader.inertia.Assets {
-    fn current() -> downloader.inertia.Frontend { downloader.inertia.Frontend { tags: "", version: "v1" } }
-}
-
 layer TestStatus: downloader.services.Status {
     fn current() -> downloader.services.AppStatus {
         downloader.services.AppStatus { name: "test", version: "1" }
@@ -43,14 +35,11 @@ layer TestDownloads: downloader.services.Downloads {
 /// The app, with files in memory.
 bundle TestApp = {
     downloader.routes.OwnPages,
-    downloader.routes.Web.App,
+    downloader.routes.Web.Http.App,
     downloader.bootstrap.WebHandlers,
     downloader.bootstrap.ApiHandlers,
-    downloader.handlers.mcp.AppTools,
     TestStatus,
     TestDownloads,
-    TestFiles,
-    TestAssets,
     std.sys.MemFs,
 }
 
@@ -59,7 +48,7 @@ const JSON: str = "Content-Type: application/json\r\n"
 const CALL: str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}"#
 
 test "the health check answers" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         let res = http.call(.Get, "/healthz")
         assert res.status == 200
         assert res.body == .Text("ok")
@@ -67,17 +56,23 @@ test "the health check answers" {
 }
 
 test "the home page is given the status and the packages" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         let res = http.call(.Get, "/", "X-Inertia: true\r\nX-Inertia-Version: v1\r\n")
         assert res.status == 200
         let .Text(body) = res.body else { assert false; return }
         assert body.contains(PACKAGE)
         assert body.contains(r#""props":{"status":{"name":"test","version":"1"},"packages":["#)
+
+        let html = http.call(.Get, "/")
+        assert html.status == 200
+        let .Text(doc) = html.body else { assert false; return }
+        assert doc.contains("<title>downloader</title>")
+        assert doc.contains("color-scheme")
     }
 }
 
 test "the API gives the status as JSON" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         let res = http.call(.Get, "/api/status")
         assert res.status == 200
         assert res.content_type == "application/json"
@@ -85,31 +80,51 @@ test "the API gives the status as JSON" {
     }
 }
 
-test "an agent gets the same status" {
-    provide { TestApp } {
+test "an agent gets the same status and supports 2026-07-28 and legacy MCP" {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         let res = http.call(.Post, "/mcp", JSON, CALL)
         assert res.status == 200
         assert res.content_type == "application/json"
         let .Text(body) = res.body else { assert false; return }
-        assert body.contains(r#""structuredContent":{"name":"test","version":"1"}"#)
+        assert body.contains(r#"\"name\":\"test\",\"version\":\"1\""#)
+        assert body.contains(r#""isError":false"#)
         assert http.call(.Post, "/mcp", JSON, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).status == 202
         assert http.call(.Get, "/mcp").status == 405
+
+        let init = http.call(.Post, "/mcp", JSON, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
+        assert init.status == 200
+        let .Text(init_body) = init.body else { assert false; return }
+        assert init_body.contains(r#""protocolVersion":"2025-11-25""#)
+
+        let discover_headers = "${JSON}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: server/discover\r\n"
+        let discover_req = r#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+        let disc = http.call(.Post, "/mcp", discover_headers, discover_req)
+        assert disc.status == 200
+        let .Text(disc_body) = disc.body else { assert false; return }
+        assert disc_body.contains(r#""resultType":"complete""#)
+        let listed = http.call(.Post, "/mcp", JSON, r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+        assert listed.status == 200
+        let .Text(list_body) = listed.body else { assert false; return }
+        assert list_body.contains(r#""name":"add_links""#)
+        assert list_body.contains(r#""name":"retry_file""#)
     }
 }
 
 test "a page of another site can't use MCP" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         assert http.call(.Post, "/mcp", "${JSON}Host: localhost\r\nOrigin: http://example.com\r\n", CALL).status == 403
         assert http.call(.Post, "/mcp", "Content-Type: text/plain\r\n", CALL).status == 415
     }
 }
 
 test "the frontend's files are served, and nothing outside their folder" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         std.sys.Fs.make_dir_all("/web/assets")?
-        std.sys.write_text("/web/assets/app-1.js", "hello()")?
+        std.sys.write_text("/web/assets/app-12345678.js", "hello()")?
         std.sys.write_text("/web/secret.txt", "secret")?
-        assert http.call(.Get, "/assets/app-1.js").status == 200
+        let ok = http.call(.Get, "/assets/app-12345678.js")
+        assert ok.status == 200
+        assert ok.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
         assert http.call(.Get, "/assets/app-2.js").status == 404
         assert http.call(.Get, "/assets/../secret.txt").status != 200
         assert http.call(.Get, "/assets/%2e%2e/secret.txt").status != 200
@@ -124,7 +139,7 @@ fn use_tool(name: str, arguments: str) -> str needs { http.App } {
 }
 
 test "links are added, checked and removed" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         let added = http.call(.Post, "/api/downloads", JSON, r#"{"links":["https://site.example/show"]}"#)
         assert added.status == 200
         assert added.body == .Text("[$PACKAGE]")
@@ -149,26 +164,27 @@ test "links are added, checked and removed" {
 }
 
 test "an agent can do the same" {
-    provide { TestApp } {
-        assert use_tool("list_downloads", "{}").contains(PACKAGE)
-        assert use_tool("add_links", r#"{"links":["https://site.example/show"]}"#).contains(PACKAGE)
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
+        let escaped = PACKAGE.replace("\"", "\\\"")
+        assert use_tool("list_downloads", "{}").contains(escaped)
+        assert use_tool("add_links", r#"{"links":["https://site.example/show"]}"#).contains(escaped)
         assert use_tool("add_links", r#"{"links":["https://example.com/"]}"#).contains(r#""isError":true"#)
         assert use_tool("add_links", r#"{"links":["https://site.example/show"],"folder":"my show"}"#).contains("lowercase")
         assert use_tool("add_links", "{}").contains(r#""isError":true"#)
-        assert use_tool("choose_files", r#"{"id":7,"files":[3]}"#).contains(PACKAGE)
+        assert use_tool("choose_files", r#"{"id":7,"files":[3]}"#).contains(escaped)
         assert use_tool("choose_files", r#"{"id":7}"#).contains(r#""isError":true"#)
-        assert use_tool("give_links", r#"{"id":7,"links":["https://site.example/show"]}"#).contains(PACKAGE)
+        assert use_tool("give_links", r#"{"id":7,"links":["https://site.example/show"]}"#).contains(escaped)
         assert use_tool("give_links", r#"{"id":7,"links":[]}"#).contains("only containers are given links")
         assert use_tool("give_links", r#"{"id":7}"#).contains(r#""isError":true"#)
-        assert use_tool("check_package", r#"{"id":7}"#).contains(PACKAGE)
+        assert use_tool("check_package", r#"{"id":7}"#).contains(escaped)
         assert use_tool("remove_package", r#"{"id":8}"#).contains("it isn't on the list")
-        assert use_tool("retry_file", r#"{"id":3}"#).contains(PACKAGE)
-        assert use_tool("nothing", "{}").contains("unknown tool")
+        assert use_tool("retry_file", r#"{"id":3}"#).contains(escaped)
+        assert use_tool("nothing", "{}").contains("Unknown tool: nothing")
     }
 }
 
 test "a page of another site can't change anything" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         let foreign = "${JSON}Host: localhost\r\nOrigin: http://example.com\r\n"
         assert http.call(.Post, "/api/downloads", foreign, r#"{"links":[]}"#).status == 403
         assert http.call(.Post, "/api/downloads/7/links", foreign, r#"{"links":["https://site.example/show"]}"#).status == 403
@@ -178,7 +194,7 @@ test "a page of another site can't change anything" {
 }
 
 test "the browser's script knows where the app is" {
-    provide { TestApp } {
+    provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         std.sys.Fs.make_dir_all("/web")?
         std.sys.write_text("/web/clicknload.user.js", r#"const APP = "https://downloader.example.com";"#)?
         assert http.call(.Get, "/clicknload.user.js", "Host: localhost:8090\r\n").body == .Text(r#"const APP = "http://localhost:8090";"#)
@@ -208,10 +224,11 @@ test "the API accepts plain HTTP links and rejects unsupported or malformed ones
         provide {
             std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory,
             http.tls.Live, http.DnsLookup,
-            downloader.routes.OwnPages, downloader.routes.Web.App,
+            downloader.routes.OwnPages, downloader.routes.Web.Http.App,
             downloader.bootstrap.WebHandlers, downloader.bootstrap.ApiHandlers,
-            downloader.handlers.mcp.AppTools,
-            TestStatus, TestFiles, TestAssets,
+            TestStatus,
+            vial.web.WebFiles.In("/web"),
+            vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }),
             downloader.services.Progress.InMemory,
             NoNetworkMega, NoNetworkHttp,
             downloader.gdrive.Config.Static(.None),

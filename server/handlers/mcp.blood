@@ -1,16 +1,32 @@
 namespace downloader.handlers.mcp
 
+const INSTRUCTIONS: str = "A self-hosted download manager. Add links with add_links (listing happens in the background), poll list_downloads until a package is `choosing`, then pick files with choose_files. Containers wait in `opening` until given links with give_links."
+
 /// Answers one MCP message.
-pub fn store(req: http.Request) -> http.Response needs { downloader.mcp.Tools } {
-    let kind = std.text.ascii_lower_str(req.header("Content-Type") ?? "")
-    if kind.split(";")[0].trim() != "application/json" {
+pub fn store(req: http.Request, bytes: [u8]) -> http.Response
+    needs { downloader.services.Status, downloader.services.Downloads } {
+    if !vial.web.is_json_content_type(req) {
         return http.Response.text(415, "Content-Type must be application/json")
     }
-    match downloader.mcp.answer(req.body_bytes()) {
-        .Some(body) => http.Response.text(200, body.clone()).with_content_type("application/json"),
-        // Nothing to say to a notification.
-        .None => http.Response.empty(202),
+    let status = downloader.services.Status.current()
+    let headers = vial.mcp.Headers {
+        version: req.header("MCP-Protocol-Version"),
+        method: req.header("Mcp-Method"),
+        name: req.header("Mcp-Name"),
     }
+    let about = vial.mcp.About { name: status.name.clone(), version: status.version.clone(), instructions: INSTRUCTIONS }
+    let answer = match vial.mcp.read(bytes, headers, about) {
+        .Known { answer } => answer,
+        .ListTools { asked } => vial.mcp.listed(asked, tools_json()),
+        .CallTool { asked, name, arguments } => match call_tool(name, arguments) {
+            .Some(said) => vial.mcp.called(asked, [vial.mcp.content(.Text { text: said.text })], said.is_error),
+            .None => vial.mcp.no_tool(asked, name),
+        },
+    }
+    if answer.body.is_empty() { return http.Response.empty(answer.status) }
+    http.Response.text(answer.status, answer.body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
 }
 
 @derive(std.Json)
@@ -25,83 +41,122 @@ struct Chosen { id: i64, files: Vec<i64> }
 @derive(std.Json)
 struct Given { id: i64, links: Vec<str>, @std.Json(default: true) name: str }
 
+struct Said { text: str, is_error: bool }
+struct ToolFailed { message: str }
+
+@derive(std.Json)
+struct ToolEntry {
+    name: str,
+    description: str,
+    @std.Json(rename: "inputSchema", raw) input_schema: str,
+}
+
 const NOTHING: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 const BY_ID: str = r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}"#
 
-/// What agents can do: the same as the API, with the same services.
-pub layer AppTools: downloader.mcp.Tools needs { downloader.services.Status, downloader.services.Downloads } {
-    fn server() -> downloader.mcp.ServerInfo {
-        let status = downloader.services.Status.current()
-        downloader.mcp.ServerInfo { name: status.name.clone(), version: status.version.clone() }
+fn tools_json() -> str {
+    let entries: Vec<ToolEntry> = [
+        ToolEntry {
+            name: "get_status",
+            description: "Get the name and version of the running download manager.",
+            input_schema: NOTHING,
+        },
+        ToolEntry {
+            name: "list_downloads",
+            description: "List the packages (added links) with their files, status, size, bytes done and speed in bytes per second.",
+            input_schema: NOTHING,
+        },
+        ToolEntry {
+            name: "add_links",
+            description: "Add links to Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire, 1fichier, or Google Drive, to Filecrypt containers, or to direct HTTP/HTTPS files. The state of a container is `opening` until a person opens its link in a browser, or give_links gives it the links there. Listing links takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing, except in containers. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
+            input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"folder":{"type":"string","pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
+        },
+        ToolEntry {
+            name: "give_links",
+            description: "Give a container (a package that is `opening`) the links on its page, which a person has to open in a browser. Links to unsupported sites are skipped. Then its state is `listing`, and choose_files is next.",
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"links":{"type":"array","items":{"type":"string"}},"name":{"type":"string","description":"What the container is called"}},"required":["id","links"],"additionalProperties":false}"#,
+        },
+        ToolEntry {
+            name: "choose_files",
+            description: "Download the files with these ids of a package, and not its other files. `known` files were downloaded before.",
+            input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"files":{"type":"array","items":{"type":"integer"}}},"required":["id","files"],"additionalProperties":false}"#,
+        },
+        ToolEntry {
+            name: "check_package",
+            description: "Look for new files behind a package's link, to choose from with choose_files.",
+            input_schema: BY_ID,
+        },
+        ToolEntry {
+            name: "remove_package",
+            description: "Take a package off the list and stop its downloads. Downloaded files are kept.",
+            input_schema: BY_ID,
+        },
+        ToolEntry {
+            name: "retry_file",
+            description: "Download a file now, also when it failed or was downloaded already.",
+            input_schema: BY_ID,
+        },
+    ]
+    std.json.encode(entries)
+}
+
+fn call_tool(name: str, arguments: std.json.Value) -> Option<Said>
+    needs { downloader.services.Status, downloader.services.Downloads } {
+    if !is_known_tool(name) { return .None }
+    let encoded = std.json.encode(arguments)
+    match try run_tool(name, encoded) {
+        .Ok(text) => .Some(Said { text, is_error: false }),
+        .Err(err) => .Some(Said { text: err.message, is_error: true }),
     }
-    fn list() -> Vec<downloader.mcp.Tool> {
-        [
-            downloader.mcp.Tool {
-                name: "get_status", description: "Get the name and version of the running download manager.", input_schema: NOTHING,
-            },
-            downloader.mcp.Tool {
-                name: "list_downloads",
-                description: "List the packages (added links) with their files, status, size, bytes done and speed in bytes per second.",
-                input_schema: NOTHING,
-            },
-            downloader.mcp.Tool {
-                name: "add_links",
-                description: "Add links to Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire, 1fichier, or Google Drive, to Filecrypt containers, or to direct HTTP/HTTPS files. The state of a container is `opening` until a person opens its link in a browser, or give_links gives it the links there. Listing links takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing, except in containers. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
-                input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"folder":{"type":"string","pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
-            },
-            downloader.mcp.Tool {
-                name: "give_links",
-                description: "Give a container (a package that is `opening`) the links on its page, which a person has to open in a browser. Links to unsupported sites are skipped. Then its state is `listing`, and choose_files is next.",
-                input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"links":{"type":"array","items":{"type":"string"}},"name":{"type":"string","description":"What the container is called"}},"required":["id","links"],"additionalProperties":false}"#,
-            },
-            downloader.mcp.Tool {
-                name: "choose_files",
-                description: "Download the files with these ids of a package, and not its other files. `known` files were downloaded before.",
-                input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"files":{"type":"array","items":{"type":"integer"}}},"required":["id","files"],"additionalProperties":false}"#,
-            },
-            downloader.mcp.Tool { name: "check_package", description: "Look for new files behind a package's link, to choose from with choose_files.", input_schema: BY_ID },
-            downloader.mcp.Tool { name: "remove_package", description: "Take a package off the list and stop its downloads. Downloaded files are kept.", input_schema: BY_ID },
-            downloader.mcp.Tool { name: "retry_file", description: "Download a file now, also when it failed or was downloaded already.", input_schema: BY_ID },
-        ]
+}
+
+fn is_known_tool(name: str) -> bool {
+    match name {
+        "get_status" | "list_downloads" | "add_links" | "give_links"
+        | "choose_files" | "check_package" | "remove_package" | "retry_file" => true,
+        _ => false,
     }
-    fn call(name: str, arguments: str) -> str fails { downloader.mcp.UnknownTool, downloader.mcp.ToolFailed } {
-        try {
-            match name {
-                "get_status" => return std.json.encode(downloader.services.Status.current()),
-                "list_downloads" => {}
-                "add_links" => {
-                    let input = std.json.decode<downloader.handlers.api.downloads.NewLinks>(arguments) ?? fail downloader.mcp.ToolFailed { message: "links must be a list of links" }
-                    downloader.services.Downloads.add(input.links, input.folder, input.start)?; ()
-                }
-                "give_links" => {
-                    let input = std.json.decode<Given>(arguments) ?? fail downloader.mcp.ToolFailed { message: "id must be a number and links a list of links" }
-                    downloader.services.Downloads.give(input.id, input.links, input.name)?
-                }
-                "choose_files" => {
-                    let input = std.json.decode<Chosen>(arguments) ?? fail downloader.mcp.ToolFailed { message: "id must be a number and files a list of numbers" }
-                    downloader.services.Downloads.choose(input.id, input.files)?
-                }
-                "check_package" => downloader.services.Downloads.check(id_in(arguments)?)?,
-                "remove_package" => downloader.services.Downloads.remove(id_in(arguments)?)?,
-                "retry_file" => downloader.services.Downloads.retry(id_in(arguments)?)?,
-                _ => fail downloader.mcp.UnknownTool { name: name.clone() },
+}
+
+fn run_tool(name: str, arguments: str) -> str
+    needs { downloader.services.Status, downloader.services.Downloads }
+    fails { ToolFailed } {
+    try {
+        match name {
+            "get_status" => return std.json.encode(downloader.services.Status.current()),
+            "list_downloads" => {}
+            "add_links" => {
+                let input = std.json.decode<downloader.handlers.api.downloads.NewLinks>(arguments) ?? fail ToolFailed { message: "links must be a list of links" }
+                downloader.services.Downloads.add(input.links, input.folder, input.start)?; ()
             }
-            std.json.encode(Packages { packages: downloader.services.Downloads.list()? })
-        } catch {
-            downloader.downloads.Error.NotFound => fail failed(.NotFound),
-            downloader.downloads.Error.Unsupported { link } => fail failed(.Unsupported { link: link.clone() }),
-            downloader.downloads.Error.NotContainer => fail failed(.NotContainer),
-            downloader.downloads.Error.BadFolder { folder } => fail failed(.BadFolder { folder: folder.clone() }),
-            downloader.downloads.Error.Storage { message } => fail failed(.Storage { message: message.clone() }),
-            _ => ?,
+            "give_links" => {
+                let input = std.json.decode<Given>(arguments) ?? fail ToolFailed { message: "id must be a number and links a list of links" }
+                downloader.services.Downloads.give(input.id, input.links, input.name)?
+            }
+            "choose_files" => {
+                let input = std.json.decode<Chosen>(arguments) ?? fail ToolFailed { message: "id must be a number and files a list of numbers" }
+                downloader.services.Downloads.choose(input.id, input.files)?
+            }
+            "check_package" => downloader.services.Downloads.check(id_in(arguments)?)?,
+            "remove_package" => downloader.services.Downloads.remove(id_in(arguments)?)?,
+            "retry_file" => downloader.services.Downloads.retry(id_in(arguments)?)?,
+            _ => fail ToolFailed { message: "unknown tool: $name" },
         }
+        std.json.encode(Packages { packages: downloader.services.Downloads.list()? })
+    } catch {
+        downloader.downloads.Error.NotFound => fail failed(.NotFound),
+        downloader.downloads.Error.Unsupported { link } => fail failed(.Unsupported { link: link.clone() }),
+        downloader.downloads.Error.NotContainer => fail failed(.NotContainer),
+        downloader.downloads.Error.BadFolder { folder } => fail failed(.BadFolder { folder: folder.clone() }),
+        downloader.downloads.Error.Storage { message } => fail failed(.Storage { message: message.clone() }),
+        _ => ?,
     }
 }
 
-fn failed(error: downloader.downloads.Error) -> downloader.mcp.ToolFailed {
-    downloader.mcp.ToolFailed { message: downloader.handlers.message(error) }
+fn failed(error: downloader.downloads.Error) -> ToolFailed {
+    ToolFailed { message: downloader.handlers.message(error) }
 }
 
-fn id_in(arguments: str) -> i64 fails { downloader.mcp.ToolFailed } {
-    (std.json.decode<ById>(arguments) ?? fail downloader.mcp.ToolFailed { message: "id must be a number" }).id
+fn id_in(arguments: str) -> i64 fails { ToolFailed } {
+    (std.json.decode<ById>(arguments) ?? fail ToolFailed { message: "id must be a number" }).id
 }

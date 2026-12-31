@@ -1,5 +1,12 @@
 namespace downloader.handlers.downloads
 
+const THEME_HEAD: str = """
+<script>
+// The color scheme saved by the theme toggle, before anything is drawn.
+try { document.documentElement.dataset.colorScheme = localStorage.getItem("color-scheme") ?? "system" } catch {}
+</script>
+"""
+
 /// The props of `web/src/pages/Downloads/Index.svelte`.
 @derive(std.Json)
 struct Index {
@@ -11,11 +18,12 @@ struct Index {
 
 /// The home page.
 pub fn index(req: http.Request) -> http.Response
-    needs { downloader.services.Status, downloader.services.Downloads, downloader.inertia.Assets } {
+    needs { downloader.services.Status, downloader.services.Downloads, vial.web.Assets } {
     let error = ""
     let packages = downloader.services.Downloads.list() catch { e => {
         error = downloader.handlers.message(e)
         []
     } }
-    downloader.inertia.render(req, "Downloads/Index", Index { status: downloader.services.Status.current(), packages, error })
+    let opts = vial.web.DocumentOptions { title: "downloader", head_html: THEME_HEAD }
+    vial.web.inertia_render(req, "Downloads/Index", Index { status: downloader.services.Status.current(), packages, error }, opts)
 }

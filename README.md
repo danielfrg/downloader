@@ -1,19 +1,75 @@
 # downloader
 
-A self-hosted download manager written in Blood, with a web UI, a JSON API and an MCP endpoint.
+A self-hosted download manager with a web UI, JSON API and MCP endpoint for agents.
+Written in [Blood](https://blood-lang.org/).
 
-It downloads files and folders from Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire,
-1fichier, Google Drive, Filecrypt containers, and direct HTTP/HTTPS file links. Adding a link shows its
-files, and nothing is downloaded until you choose some. Adding a folder again, or "Check for new", has only
-the files chosen that weren't downloaded before, even when those were moved away. See [PLAN.md](PLAN.md)
-for what comes next.
+Downloads files and folders from Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire, 1fichier, Google Drive, Filecrypt containers, and direct HTTP/HTTPS links. Adding a link lists its files and waits for you to choose; adding a folder again (or "Check for new") pre-selects only files that haven't been downloaded before, even if earlier files were moved away. See [PLAN.md](PLAN.md) for what comes next.
 
-Links can be given a name, like `my-show`: their files go in a folder called that, in the place of the site's
-own folder. Names have only lowercase letters, numbers and single dashes, and several links can have the same one.
+## Usage
 
-## Run it
+Use the pre-built image with `/data` for the database and `/downloads` for the downloaded files:
 
-Install Blood, Node, pnpm, just and watchexec, and:
+```sh
+docker run -it -p 8080:8080 \
+    -v downloader-data:/data \
+    -v /path/to/downloads:/downloads \
+    ghcr.io/danielfrg/downloader:latest
+```
+
+- `/data` holds the SQLite database and `/downloads` holds finished files (unfinished parts live in `/downloads/.incomplete`).
+- Runs as user `1000`, which must be able to write to both volumes.
+- Run only one instance per `/data` volume.
+- In Kubernetes, a Service named `downloader` injects a `DOWNLOADER_PORT` env var that isn't a port number — set `enableServiceLinks: false` on the pod spec.
+- There is no login: only expose it to computers you trust.
+
+## Folders and API
+
+Links can be given a folder name like `my-show` (lowercase letters, numbers and single dashes) so files go into that folder instead of the site's own folder; multiple links can share a name.
+
+All JSON endpoints live in `server/routes/api.blood` under `/api`:
+
+```sh
+curl http://localhost:8080/api/downloads --json '{"links": ["https://mega.nz/folder/ID#KEY"], "folder": "my-show"}'
+```
+
+That lists the files without starting them. `POST /api/downloads/ID/choose` with `{"files": [1, 2]}` downloads the chosen files, or pass `"start": true` next to `links` to download everything new automatically (containers always wait for you to choose).
+
+## Click'n'Load
+
+To send Click'n'Load buttons from browser pages to downloader (even when it runs on another host):
+
+1. Install a userscript extension such as Tampermonkey or Violentmonkey.
+2. Open `/clicknload.user.js` at your downloader address and install it.
+
+Clicking a Click'n'Load button opens downloader with the links and folder name filled in without starting any download. Encrypted buttons require downloader to be opened over HTTPS or `localhost`. Captchas and container pages (such as Filecrypt) are always opened by you in the browser.
+
+## MCP
+
+Agents connect to `/mcp` over Streamable HTTP. In Claude Code:
+
+```sh
+claude mcp add --transport http downloader https://downloader.example.com/mcp
+```
+
+They can check status, list packages and progress, add links, hand links to an open container, choose files, check for new files, remove packages, and retry failed downloads.
+
+## Settings
+
+Environment variables (`just` also loads `.env`):
+
+| Variable | Desc |
+|---|---|
+| `DOWNLOADER_HOST`, `DOWNLOADER_PORT` | Where to listen. Only `127.0.0.1:8090` unless set (`0.0.0.0:8080` in the container) |
+| `DOWNLOADER_DIR` | Where downloaded files go (`../data/downloads`, `/downloads` in the container) |
+| `DOWNLOADER_DATABASE` | The SQLite file remembering packages and finished files (`../data/downloader.db`, `/data/downloader.db` in the container) |
+| `DOWNLOADER_WEB`, `DOWNLOADER_VITE` | The built web client (`../web/dist`, `/app/web` in the container), or Vite's dev server address |
+| `DOWNLOADER_GDRIVE_API_KEY` | Optional Google Drive API v3 key; public endpoints are used when unset |
+
+Moving downloaded files or changing `DOWNLOADER_DIR` later is fine: finished files are tracked by site and remote ID.
+
+## Development
+
+Dependencies are [Blood](https://blood-lang.org/), Node, pnpm, just and watchexec:
 
 ```sh
 just install  # once
@@ -21,64 +77,7 @@ just dev
 ```
 
 - Web UI: http://localhost:8090
-- JSON API: http://localhost:8090/api/downloads, all of it is in `server/routes/api.blood`
-- MCP (Streamable HTTP): http://localhost:8090/mcp
+- JSON API: http://localhost:8090/api/downloads
+- MCP: http://localhost:8090/mcp
 
-There is no login: only let computers you trust reach it. It listens on this computer only, unless
-`DOWNLOADER_HOST` is set.
-
-```sh
-curl http://localhost:8090/api/downloads --json '{"links": ["https://mega.nz/folder/ID#KEY"]}'
-```
-
-That only lists the files. `POST /api/downloads/ID/choose` with `{"files": [1, 2]}` downloads those, and
-`"start": true` next to `links` downloads everything new without asking.
-
-In both, `"folder": "my-show"` is the name.
-
-## Click'n'Load
-
-Some pages have a button that gives their links to a download manager on the same computer. To have it send them
-to downloader, also when that runs somewhere else:
-
-1. Install a userscript extension in the browser, like Tampermonkey or Violentmonkey.
-2. Open `/clicknload.user.js` at the address of downloader, and install it.
-
-The button then opens downloader with the links and the name filled in, and nothing is downloaded until you
-choose the files. The script runs on every page, but only acts on those buttons. downloader has to be opened
-with HTTPS or on `localhost` for buttons that send their links encrypted, which are most of them.
-
-downloader doesn't open such pages itself: captchas and other checks are for you, in the browser.
-
-## Settings
-
-Environment variables, which `just` also reads from a `.env` file:
-
-| Variable | Default | What it is |
-| --- | --- | --- |
-| `DOWNLOADER_HOST` | `127.0.0.1` | The address to listen on |
-| `DOWNLOADER_PORT` | `8090` | The port |
-| `DOWNLOADER_DIR` | `../data/downloads` | Where the files go |
-| `DOWNLOADER_DATABASE` | `../data/downloader.db` | The SQLite file that remembers what was added and downloaded |
-| `DOWNLOADER_WEB` | `../web/dist` | The folder with the built web client |
-| `DOWNLOADER_GDRIVE_API_KEY` | *(unset)* | Optional Google Drive API v3 key for listing and downloading Drive links; public endpoints are used when unset |
-
-Moving files away or changing `DOWNLOADER_DIR` later is fine: a finished file is recognized by what the
-site calls it, not by where it is.
-
-## Docker
-
-```sh
-docker build -t downloader .
-docker run -p 8080:8080 -v ./data:/data -v ~/Downloads:/downloads downloader
-```
-
-- `/data` has the database, and `/downloads` the files. A file that isn't finished is in
-  `/downloads/.incomplete`.
-- It runs as user 1000, which has to be able to write to both.
-- Run only one with the same `/data`.
-- In Kubernetes, a Service named `downloader` sets `DOWNLOADER_PORT` to something that isn't a port: use
-  `enableServiceLinks: false`.
-
-`.github/workflows/image.yml` tests and builds the image, and publishes it from `main`.
-`scripts/container-smoke.sh IMAGE` checks a built one.
+Run `just check` for tests, type checks and lint, and `just build` to build the web client and server binary. `.github/workflows/image.yml` tests, builds and publishes the container image from `main`; `scripts/container-smoke.sh IMAGE` checks a built image.

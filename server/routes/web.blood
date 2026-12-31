@@ -8,6 +8,10 @@ pub service Web {
     @http.request(req)
     fn downloads(req: http.Request) -> http.Response
 
+    @http.get(path: "/settings")
+    @http.request(req)
+    fn settings(req: http.Request) -> http.Response
+
     @http.get(path: "/assets/{file}")
     @http.request(req)
     fn asset(req: http.Request, file: str) -> http.Response

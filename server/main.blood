@@ -8,6 +8,7 @@ pub fn main()
         let frontend = downloader.bootstrap.frontend(settings)?
         provide {
             downloader.bootstrap.App,
+            downloader.services.Status.Live(settings.dir),
             downloader.gdrive.Config.Static(settings.gdrive_api_key),
             vial.web.WebFiles.In(settings.web),
             downloader.services.Downloads.Live(settings.dir),

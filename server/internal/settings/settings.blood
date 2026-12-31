@@ -25,15 +25,9 @@ pub fn load() -> Settings needs { std.sys.Env } fails { vial.web.InvalidSetting 
         host: vial.web.env_host("DOWNLOADER_HOST")?,
         port: vial.web.env_port("DOWNLOADER_PORT", DEFAULT_PORT)?,
         web: std.sys.Env.var("DOWNLOADER_WEB") ?? "../web/dist",
-        vite: std.sys.Env.var("DOWNLOADER_VITE"),
+        vite: vial.web.env_optional("DOWNLOADER_VITE"),
         dir: std.sys.Env.var("DOWNLOADER_DIR") ?? "../data/downloads",
         database: std.sys.Env.var("DOWNLOADER_DATABASE") ?? "../data/downloader.db",
-        gdrive_api_key: load_optional_nonempty("DOWNLOADER_GDRIVE_API_KEY"),
+        gdrive_api_key: vial.web.env_optional("DOWNLOADER_GDRIVE_API_KEY"),
     }
-}
-
-fn load_optional_nonempty(key: str) -> Option<str> needs { std.sys.Env } {
-    let .Some(text) = std.sys.Env.var(key) else { return .None }
-    let trimmed = text.trim()
-    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }

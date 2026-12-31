@@ -1,0 +1,17 @@
+namespace downloader.handlers.settings
+
+/// The props of `web/src/pages/Settings/Index.svelte`.
+@derive(std.Json)
+struct Show {
+    status: downloader.services.AppStatus,
+}
+
+/// The settings and logs page.
+pub fn show(req: http.Request) -> http.Response
+    needs { downloader.services.Status, vial.web.Assets } {
+    let opts = vial.web.DocumentOptions {
+        title: "Settings · downloader",
+        head_html: vial.web.color_scheme_head_script(),
+    }
+    vial.web.inertia_render(req, "Settings/Index", Show { status: downloader.services.Status.current() }, opts)
+}

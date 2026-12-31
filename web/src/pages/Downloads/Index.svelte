@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { router } from "@inertiajs/svelte";
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import Plus from "@lucide/svelte/icons/plus";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Settings from "@lucide/svelte/icons/settings";
   import Trash from "@lucide/svelte/icons/trash-2";
   import { onMount } from "svelte";
   import { Button } from "@ui-sdk/svelte/button";
@@ -146,6 +148,16 @@
         </Button>
       </div>
       <Input class="search" type="search" aria-label="Filter by name" placeholder="Filter…" bind:value={search} />
+      <Button
+        data-variant="ghost"
+        data-size="sm"
+        type="button"
+        title="Settings & Logs"
+        aria-label="Settings & Logs"
+        onclick={() => router.visit("/settings")}
+      >
+        <Settings size={16} aria-hidden="true" />
+      </Button>
       <ThemeToggle />
     </header>
 

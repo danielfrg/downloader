@@ -1,10 +1,10 @@
 namespace downloader.workers.links
 
 /// Asks the sites what is behind the links that were added. Runs until the app stops.
-pub fn serve() needs { sql.Db, downloader.services.Sites, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve() needs { sql.Db, downloader.services.Sites, std.sys.Clock, vial.web.Logs, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         let is_idle = try { !work()? } catch { e => {
-            std.sys.Stdio.eprintln("links: the database can't be used: ${std.text.show(e)}")
+            vial.web.Logs.error("links: the database can't be used: ${std.text.show(e)}")
             true
         } }
         if is_idle { std.tasks.sleep(std.time.millis(500)) catch { std.tasks.Cancelled {} => return } }
@@ -12,7 +12,7 @@ pub fn serve() needs { sql.Db, downloader.services.Sites, std.sys.Clock, std.sys
 }
 
 /// Looks at one package. False when there is none.
-pub fn work() -> bool needs { sql.Db, downloader.services.Sites, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+pub fn work() -> bool needs { sql.Db, downloader.services.Sites, std.sys.Clock, vial.web.Logs } fails { sql.Error } {
     let package = downloader.downloads.next_unlisted()? ?? return false
     let links = downloader.downloads.links_of(package)?
     let found: Vec<downloader.downloads.Found> = []
@@ -38,8 +38,8 @@ pub fn work() -> bool needs { sql.Db, downloader.services.Sites, std.sys.Clock, 
 }
 
 fn not_listed(package: downloader.downloads.Unlisted, error: downloader.sites.Error)
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    needs { sql.Db, std.sys.Clock, vial.web.Logs } fails { sql.Error } {
     // Without the link, because it has the key.
-    std.sys.Stdio.eprintln("package ${package.id}: ${std.text.show(error)}")
+    vial.web.Logs.error("package ${package.id}: ${std.text.show(error)}")
     downloader.downloads.not_listed(package, error)?
 }

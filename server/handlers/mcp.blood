@@ -9,24 +9,16 @@ pub fn store(req: http.Request, bytes: [u8]) -> http.Response
         return http.Response.text(415, "Content-Type must be application/json")
     }
     let status = downloader.services.Status.current()
-    let headers = vial.mcp.Headers {
-        version: req.header("MCP-Protocol-Version"),
-        method: req.header("Mcp-Method"),
-        name: req.header("Mcp-Name"),
-    }
     let about = vial.mcp.About { name: status.name.clone(), version: status.version.clone(), instructions: INSTRUCTIONS }
-    let answer = match vial.mcp.read(bytes, headers, about) {
+    let answer = match vial.mcp.read(bytes, vial.web.mcp_headers(req), about) {
         .Known { answer } => answer,
         .ListTools { asked } => vial.mcp.listed(asked, tools_json()),
         .CallTool { asked, name, arguments } => match call_tool(name, arguments) {
-            .Some(said) => vial.mcp.called(asked, [vial.mcp.content(.Text { text: said.text })], said.is_error),
+            .Some(said) => vial.mcp.called(asked, [vial.mcp.text_content(said.text)], said.is_error),
             .None => vial.mcp.no_tool(asked, name),
         },
     }
-    if answer.body.is_empty() { return http.Response.empty(answer.status) }
-    http.Response.text(answer.status, answer.body.clone())
-        .with_content_type("application/json")
-        .with_header("Cache-Control", "no-store")
+    vial.web.mcp_response(answer)
 }
 
 @derive(std.Json)
@@ -44,60 +36,51 @@ struct Given { id: i64, links: Vec<str>, @std.Json(default: true) name: str }
 struct Said { text: str, is_error: bool }
 struct ToolFailed { message: str }
 
-@derive(std.Json)
-struct ToolEntry {
-    name: str,
-    description: str,
-    @std.Json(rename: "inputSchema", raw) input_schema: str,
-}
-
-const NOTHING: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 const BY_ID: str = r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}"#
 
 fn tools_json() -> str {
-    let entries: Vec<ToolEntry> = [
-        ToolEntry {
+    vial.mcp.encode_tools([
+        vial.mcp.ToolEntry {
             name: "get_status",
             description: "Get the name and version of the running download manager.",
-            input_schema: NOTHING,
+            input_schema: vial.mcp.EMPTY_SCHEMA,
         },
-        ToolEntry {
+        vial.mcp.ToolEntry {
             name: "list_downloads",
             description: "List the packages (added links) with their files, status, size, bytes done and speed in bytes per second.",
-            input_schema: NOTHING,
+            input_schema: vial.mcp.EMPTY_SCHEMA,
         },
-        ToolEntry {
+        vial.mcp.ToolEntry {
             name: "add_links",
             description: "Add links to Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire, 1fichier, or Google Drive, to Filecrypt containers, or to direct HTTP/HTTPS files. The state of a container is `opening` until a person opens its link in a browser, or give_links gives it the links there. Listing links takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing, except in containers. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
             input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"folder":{"type":"string","pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
         },
-        ToolEntry {
+        vial.mcp.ToolEntry {
             name: "give_links",
             description: "Give a container (a package that is `opening`) the links on its page, which a person has to open in a browser. Links to unsupported sites are skipped. Then its state is `listing`, and choose_files is next.",
             input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"links":{"type":"array","items":{"type":"string"}},"name":{"type":"string","description":"What the container is called"}},"required":["id","links"],"additionalProperties":false}"#,
         },
-        ToolEntry {
+        vial.mcp.ToolEntry {
             name: "choose_files",
             description: "Download the files with these ids of a package, and not its other files. `known` files were downloaded before.",
             input_schema: r#"{"type":"object","properties":{"id":{"type":"integer","description":"The package"},"files":{"type":"array","items":{"type":"integer"}}},"required":["id","files"],"additionalProperties":false}"#,
         },
-        ToolEntry {
+        vial.mcp.ToolEntry {
             name: "check_package",
             description: "Look for new files behind a package's link, to choose from with choose_files.",
             input_schema: BY_ID,
         },
-        ToolEntry {
+        vial.mcp.ToolEntry {
             name: "remove_package",
             description: "Take a package off the list and stop its downloads. Downloaded files are kept.",
             input_schema: BY_ID,
         },
-        ToolEntry {
+        vial.mcp.ToolEntry {
             name: "retry_file",
             description: "Download a file now, also when it failed or was downloaded already.",
             input_schema: BY_ID,
         },
-    ]
-    std.json.encode(entries)
+    ])
 }
 
 fn call_tool(name: str, arguments: std.json.Value) -> Option<Said>

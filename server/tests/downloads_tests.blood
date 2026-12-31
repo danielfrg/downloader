@@ -56,7 +56,7 @@ const BOX: str = "https://box.example/a"
 const PART: str = "https://site.example/file"
 
 /// Does all there is to do.
-fn work() needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { sql.Error } {
+fn work() needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, vial.web.Logs } fails { sql.Error } {
     while downloader.workers.links.work()? {}
     while downloader.workers.files.work(DIR)? {}
 }
@@ -66,7 +66,7 @@ fn show() -> downloader.downloads.Package needs { sql.Db } fails { sql.Error } {
 fn statuses() -> str needs { sql.Db } fails { sql.Error } { std.text.join([f.status.clone() for f in show()?.files], " ") }
 
 test "nothing is downloaded until the files are chosen" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(3) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(3) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add(SHOW, "", false)?
         // Not before it is known what there is.
@@ -91,7 +91,7 @@ test "nothing is downloaded until the files are chosen" {
 }
 
 test "a folder that has a new file offers only that one" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory } {
         downloader.downloads.start()?
         provide { FakeSites(4) } {
             let id = downloader.downloads.add(SHOW, "", true)?
@@ -135,7 +135,7 @@ test "a folder that has a new file offers only that one" {
 }
 
 test "what fails is tried again, but not what is gone" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(10) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(10) } {
         downloader.downloads.start()?
         downloader.downloads.add("https://site.example/gone", "", false)?
         downloader.downloads.add("https://site.example/busy", "", false)?
@@ -160,7 +160,7 @@ test "what fails is tried again, but not what is gone" {
 }
 
 test "files go in the folder someone chose" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         downloader.downloads.add(SHOW, "my-show", true)?
         work()?
@@ -194,7 +194,7 @@ test "folders have lowercase letters, numbers and dashes" {
 }
 
 test "a container waits for its links, and they become one package" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add_container(BOX, "")?
         work()?
@@ -222,7 +222,7 @@ test "a container waits for its links, and they become one package" {
 }
 
 test "links given again don't bring files twice" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add_container(BOX, "")?
         assert downloader.downloads.give(id, ["$PART/1", "$PART/2"], 0, "Box")?
@@ -238,7 +238,7 @@ test "links given again don't bring files twice" {
 }
 
 test "a link that is gone doesn't stop the others" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add_container(BOX, "")?
         assert downloader.downloads.give(id, ["$PART/1", "https://site.example/gone"], 0, "")?
@@ -255,7 +255,7 @@ test "a link that is gone doesn't stop the others" {
 }
 
 test "a link that fails for a moment is tried again with the others" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add_container(BOX, "")?
         assert downloader.downloads.give(id, ["$PART/1", "https://site.example/busy"], 0, "")?
@@ -273,7 +273,7 @@ test "a link that fails for a moment is tried again with the others" {
 }
 
 test "a container without links that can be used says so" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add_container(BOX, "")?
         assert downloader.downloads.give(id, [], 2, "")?
@@ -284,7 +284,7 @@ test "a container without links that can be used says so" {
 }
 
 test "looking for new files in a container needs its page again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add_container(BOX, "my-box")?
         assert downloader.downloads.give(id, ["$PART/1", SHOW], 0, "Box")?
@@ -299,7 +299,7 @@ test "looking for new files in a container needs its page again" {
 }
 
 test "only containers are given links" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         downloader.downloads.start()?
         let id = downloader.downloads.add(SHOW, "", false)?
         assert !downloader.downloads.give(id, ["$PART/1"], 0, "")?
@@ -308,7 +308,7 @@ test "only containers are given links" {
 }
 
 test "a list from before containers still works" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(2) } {
         let old: Vec<sql.Migration> = []
         for i in 0..3 { old.push(downloader.downloads.MIGRATIONS[i].clone()) }
         sql.migrate(old)?
@@ -322,7 +322,7 @@ test "a list from before containers still works" {
 
 test "the service sorts out which links can be used" {
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory,
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory,
         FakeSites(2), downloader.services.Downloads.Live(DIR),
     } {
         downloader.downloads.start()?
@@ -348,7 +348,7 @@ test "mega and filecrypt claim their own hosts on malformed links" {
 
 test "give only accepts named hosts and skips non-named links" {
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory,
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory,
         FakeSites(2), downloader.services.Downloads.Live(DIR),
     } {
         downloader.downloads.start()?
@@ -367,7 +367,7 @@ test "give only accepts named hosts and skips non-named links" {
 }
 
 test "serial site runs one file at a time and propagates wait cooldown across queued files" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(1) } {
         downloader.downloads.start()?
         let p1 = downloader.downloads.add("https://serial.example/file/1", "", true)?
         let p2 = downloader.downloads.add("https://serial.example/file/2", "", true)?
@@ -421,7 +421,7 @@ test "serial site runs one file at a time and propagates wait cooldown across qu
 }
 
 test "finish updates exact file size" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(1) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, vial.web.Logs.InMemory, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(1) } {
         downloader.downloads.start()?
         downloader.downloads.add("https://site.example/unknown-size", "", true)?
         while downloader.workers.links.work()? {}

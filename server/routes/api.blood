@@ -8,6 +8,10 @@ pub service Api {
     @http.get(path: "/status")
     fn status() -> downloader.services.AppStatus
 
+    /// The last log lines, oldest first.
+    @http.get(path: "/logs")
+    fn logs() -> Vec<vial.web.LogLine>
+
     /// Everything that was added, newest first.
     @http.get(path: "/downloads")
     fn downloads() -> Vec<downloader.downloads.Package> fails { http.Answered }

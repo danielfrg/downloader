@@ -5,10 +5,10 @@ pub const AT_ONCE: u64 = 2
 
 /// Downloads the files on the list to `dir`, one after the other. Runs until the app stops.
 pub fn serve(dir: str)
-    needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, vial.web.Logs, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         let is_idle = try { !work(dir)? } catch { e => {
-            std.sys.Stdio.eprintln("files: the database can't be used: ${std.text.show(e)}")
+            vial.web.Logs.error("files: the database can't be used: ${std.text.show(e)}")
             true
         } }
         if is_idle { std.tasks.sleep(std.time.millis(500)) catch { std.tasks.Cancelled {} => return } }
@@ -17,7 +17,7 @@ pub fn serve(dir: str)
 
 /// Downloads one file. False when there is none.
 pub fn work(dir: str) -> bool
-    needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, vial.web.Logs }
     fails { sql.Error } {
     let serial = downloader.services.Sites.serial_sites()
     let job = downloader.downloads.take(serial)? ?? return false
@@ -28,14 +28,17 @@ pub fn work(dir: str) -> bool
     if !downloader.downloads.is_wanted(job.id)? { return true }
     let result = try download(job, part, dir)
     match result {
-        .Ok((path, size)) => downloader.downloads.finish(job, path, size)?,
+        .Ok((path, size)) => {
+            downloader.downloads.finish(job, path, size)?
+            vial.web.Logs.add("downloaded ${job.name}")
+        }
         .Err(error) => {
             downloader.downloads.give_back(job, error, serial.contains(job.site))?
             if error == .Stopped {
                 // The app stops, or the file was removed: then its part goes too.
                 if !downloader.downloads.is_on_list(job.id)? { let _ = try std.sys.Fs.remove(part) }
             } else {
-                std.sys.Stdio.eprintln("${job.name}: ${std.text.show(error)}")
+                vial.web.Logs.error("${job.name}: ${std.text.show(error)}")
             }
         }
     }

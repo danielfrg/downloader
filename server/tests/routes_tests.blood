@@ -3,7 +3,7 @@ namespace downloader.tests
 
 layer TestStatus: downloader.services.Status {
     fn current() -> downloader.services.AppStatus {
-        downloader.services.AppStatus { name: "test", version: "1" }
+        downloader.services.AppStatus { name: "test", version: "1", started: 1000, dir: "/downloads" }
     }
 }
 
@@ -34,13 +34,16 @@ layer TestDownloads: downloader.services.Downloads {
 
 /// The app, with files in memory.
 bundle TestApp = {
-    downloader.routes.OwnPages,
+    vial.web.Guard,
     downloader.routes.Web.Http.App,
     downloader.bootstrap.WebHandlers,
     downloader.bootstrap.ApiHandlers,
     TestStatus,
     TestDownloads,
+    vial.web.Logs.InMemory,
     std.sys.MemFs,
+    std.sys.Clock.Fixed,
+    std.sys.Stdio.Null,
 }
 
 const PACKAGE: str = r#"{"id":7,"link":"https://site.example/show","name":"Show","folder":"","state":"ready","error":"","skipped":0,"gone":0,"files":[{"id":3,"name":"a.mkv","folder":"Show","size":10,"status":"downloading","known":false,"error":"","retryAt":0,"done":4,"speed":2}]}"#
@@ -61,7 +64,7 @@ test "the home page is given the status and the packages" {
         assert res.status == 200
         let .Text(body) = res.body else { assert false; return }
         assert body.contains(PACKAGE)
-        assert body.contains(r#""props":{"status":{"name":"test","version":"1"},"packages":["#)
+        assert body.contains(r#""props":{"status":{"name":"test","version":"1","started":1000,"dir":"/downloads"},"packages":["#)
 
         let html = http.call(.Get, "/")
         assert html.status == 200
@@ -71,12 +74,23 @@ test "the home page is given the status and the packages" {
     }
 }
 
-test "the API gives the status as JSON" {
+test "the API gives the status and logs as JSON, and /settings renders" {
     provide { TestApp, vial.web.WebFiles.In("/web"), vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }) } {
         let res = http.call(.Get, "/api/status")
         assert res.status == 200
         assert res.content_type == "application/json"
-        assert res.body == .Text(r#"{"name":"test","version":"1"}"#)
+        assert res.body == .Text(r#"{"name":"test","version":"1","started":1000,"dir":"/downloads"}"#)
+
+        vial.web.Logs.add("started downloading")
+        let logs = http.call(.Get, "/api/logs")
+        assert logs.status == 200
+        let .Text(logs_body) = logs.body else { assert false; return }
+        assert logs_body.contains("started downloading")
+
+        let settings = http.call(.Get, "/settings", "X-Inertia: true\r\nX-Inertia-Version: v1\r\n")
+        assert settings.status == 200
+        let .Text(settings_body) = settings.body else { assert false; return }
+        assert settings_body.contains(r#""component":"Settings/Index""#)
     }
 }
 
@@ -222,11 +236,12 @@ layer NoNetworkMega: downloader.mega.Api {
 test "the API accepts plain HTTP links and rejects unsupported or malformed ones" {
     provide { std.sys.Host } {
         provide {
-            std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory,
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory,
             http.tls.Live, http.DnsLookup,
-            downloader.routes.OwnPages, downloader.routes.Web.Http.App,
+            vial.web.Guard, downloader.routes.Web.Http.App,
             downloader.bootstrap.WebHandlers, downloader.bootstrap.ApiHandlers,
             TestStatus,
+            vial.web.Logs.InMemory,
             vial.web.WebFiles.In("/web"),
             vial.web.Assets.Of(vial.web.Frontend { tags: "", version: "v1" }),
             downloader.services.Progress.InMemory,

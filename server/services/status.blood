@@ -9,6 +9,8 @@ pub struct AppStatus {
     pub version: str,
     pub started: i64,
     pub dir: str,
+    pub database: str,
+    pub gdrive_configured: bool,
 }
 
 pub service Status {
@@ -17,10 +19,17 @@ pub service Status {
 
 fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
-pub layer Status.Live(dir: str): Status needs { std.sys.Clock } {
+pub layer Status.Live(dir: str, database: str, gdrive_configured: bool): Status needs { std.sys.Clock } {
     let start: i64 = wall_ms()
 
     fn current() -> AppStatus {
-        AppStatus { name: "downloader", version: VERSION, started: start, dir: dir.clone() }
+        AppStatus {
+            name: "downloader",
+            version: VERSION,
+            started: start,
+            dir: dir.clone(),
+            database: database.clone(),
+            gdrive_configured,
+        }
     }
 }

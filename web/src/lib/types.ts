@@ -1,7 +1,14 @@
 // Mirrors the Blood structs that pages are given.
 
 /** `server/services/status.blood` */
-export type AppStatus = { name: string; version: string; started: number; dir: string };
+export type AppStatus = {
+  name: string;
+  version: string;
+  started: number;
+  dir: string;
+  database: string;
+  gdrive_configured: boolean;
+};
 
 /** `server/internal/downloads/downloads.blood` */
 export type Package = {

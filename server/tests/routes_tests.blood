@@ -3,7 +3,14 @@ namespace downloader.tests
 
 layer TestStatus: downloader.services.Status {
     fn current() -> downloader.services.AppStatus {
-        downloader.services.AppStatus { name: "test", version: "1", started: 1000, dir: "/downloads" }
+        downloader.services.AppStatus {
+            name: "test",
+            version: "1",
+            started: 1000,
+            dir: "/downloads",
+            database: "/data/downloader.db",
+            gdrive_configured: false,
+        }
     }
 }
 
@@ -64,7 +71,7 @@ test "the home page is given the status and the packages" {
         assert res.status == 200
         let .Text(body) = res.body else { assert false; return }
         assert body.contains(PACKAGE)
-        assert body.contains(r#""props":{"status":{"name":"test","version":"1","started":1000,"dir":"/downloads"},"packages":["#)
+        assert body.contains(r#""props":{"status":{"name":"test","version":"1","started":1000,"dir":"/downloads","database":"/data/downloader.db","gdrive_configured":false},"packages":["#)
 
         let html = http.call(.Get, "/")
         assert html.status == 200
@@ -79,7 +86,7 @@ test "the API gives the status and logs as JSON, and /settings renders" {
         let res = http.call(.Get, "/api/status")
         assert res.status == 200
         assert res.content_type == "application/json"
-        assert res.body == .Text(r#"{"name":"test","version":"1","started":1000,"dir":"/downloads"}"#)
+        assert res.body == .Text(r#"{"name":"test","version":"1","started":1000,"dir":"/downloads","database":"/data/downloader.db","gdrive_configured":false}"#)
 
         vial.web.Logs.add("started downloading")
         let logs = http.call(.Get, "/api/logs")

@@ -5,11 +5,26 @@ namespace downloader.downloads
 pub struct Job { id: i64, site: str, remote_id: str, name: str, folder: str, source: str, attempts: i64 }
 
 /// The next file to download. No other worker gets it.
-pub fn take() -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// Queued files whose `site` is in `serial_sites` are excluded while another file of that same site
+/// is already `downloading`.
+pub fn take(serial_sites: [str]) -> Option<Job> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
+    if serial_sites.is_empty() {
+        return sql"""
+            UPDATE files SET status = 'downloading', error = ''
+            WHERE id = (SELECT id FROM files WHERE status = 'queued' AND retry_at <= $now ORDER BY id LIMIT 1)
+            RETURNING id, site, remote_id, name, folder, source, attempts
+        """.returning_opt<Job>()?
+    }
+    let serial = sql.list(serial_sites)
     sql"""
         UPDATE files SET status = 'downloading', error = ''
-        WHERE id = (SELECT id FROM files WHERE status = 'queued' AND retry_at <= $now ORDER BY id LIMIT 1)
+        WHERE id = (
+            SELECT id FROM files
+            WHERE status = 'queued' AND retry_at <= $now
+                AND site NOT IN (SELECT site FROM files WHERE status = 'downloading' AND site IN $serial)
+            ORDER BY id LIMIT 1
+        )
         RETURNING id, site, remote_id, name, folder, source, attempts
     """.returning_opt<Job>()?
 }
@@ -25,10 +40,10 @@ pub fn is_on_list(file: i64) -> bool needs { sql.Db } fails { sql.Error } {
 }
 
 /// A file is there. From now on it is known, also when its package is removed.
-pub fn finish(job: Job, path: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn finish(job: Job, path: str, size: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let now = now_ms()
     sql.tx_write({ mut tx =>
-        tx.exec(sql"UPDATE files SET status = 'finished', error = '' WHERE id = ${job.id}")?
+        tx.exec(sql"UPDATE files SET status = 'finished', size = $size, error = '' WHERE id = ${job.id}")?
         tx.exec(sql"""
             INSERT INTO finished (site, remote_id, path, finished_at) VALUES (${job.site}, ${job.remote_id}, $path, $now)
             ON CONFLICT (site, remote_id) DO UPDATE SET path = excluded.path, finished_at = excluded.finished_at
@@ -38,14 +53,28 @@ pub fn finish(job: Job, path: str) needs { sql.Db, std.sys.Clock } fails { sql.E
 }
 
 /// A file isn't there: it is tried again later, or not.
-pub fn give_back(job: Job, error: downloader.sites.Error) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+/// When `site_wide_wait` is true and `error` is `.Wait`, other queued files of `job.site` also have
+/// their `retry_at` pushed forward.
+pub fn give_back(job: Job, error: downloader.sites.Error, site_wide_wait: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let is_wait = error is .Wait { .. }
     let next = after(error, job.attempts)
     let status = if next.is_over { "failed" } else { "queued" }
     let retry_at = now_ms() + next.wait_ms
-    let _ = sql"""
-        UPDATE files SET status = $status, error = ${next.message}, attempts = ${next.attempts}, retry_at = $retry_at
-        WHERE id = ${job.id} AND status = 'downloading'
-    """.exec()?
+    sql.tx_write({ mut tx =>
+        tx.exec(sql"""
+            UPDATE files SET status = $status, error = ${next.message}, attempts = ${next.attempts}, retry_at = $retry_at
+            WHERE id = ${job.id} AND status = 'downloading'
+        """)?
+        if site_wide_wait && is_wait {
+            tx.exec(sql"""
+                UPDATE files
+                SET retry_at = MAX(retry_at, $retry_at),
+                    error = CASE WHEN error = '' THEN ${next.message} ELSE error END
+                WHERE site = ${job.site} AND status = 'queued' AND id <> ${job.id}
+            """)?
+        }
+        ()
+    })?
 }
 
 /// Downloads a file right away, or again when it is there already. False when there is no such file.

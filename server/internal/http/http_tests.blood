@@ -1,0 +1,321 @@
+namespace downloader.direct
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "cleans http and https links" {
+    assert clean("  https://example.com/file.zip  ") == .Some("https://example.com/file.zip")
+    assert clean("HTTPS://Files.EXAMPLE.com:8443/Path/File.ZIP?Token=AbC&x=1#section")
+        == .Some("https://files.example.com:8443/Path/File.ZIP?Token=AbC&x=1")
+    assert clean("HTTP://Example.COM/a/b?k=V#frag") == .Some("http://example.com/a/b?k=V")
+    assert clean("https://Example.COM") == .Some("https://example.com/")
+    assert clean("http://[2001:DB8::1]:8080/dl/a.bin#top") == .Some("http://[2001:db8::1]:8080/dl/a.bin")
+
+    for bad in [
+        "",
+        "   ",
+        "example.com/file.zip",
+        "ftp://example.com/file.zip",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://",
+        "https:///missing-host",
+        "http://:8080/path",
+        "https://example.com/my file.zip",
+        "https://ex ample.com/file.zip",
+        "https://user:pass@example.com/file.zip",
+    ] {
+        assert clean(bad) is .None
+    }
+}
+
+test "lists direct file via HEAD and falls back to Range GET on 405" {
+    // HEAD 200 with Content-Disposition + Content-Length.
+    let state_head = FakeHttpState.new([
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"Report 2026.pdf\""),
+            hdr("Content-Length", "1024"),
+            hdr("Content-Type", "application/pdf"),
+        ], ""),
+    ])
+    defer FakeHttpState.close(move state_head)
+    provide { FakeHttp(state_head) } {
+        let listing = list("HTTPS://Files.EXAMPLE/dl?id=42#top")?
+        assert listing.name == "Report 2026.pdf"
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "https://files.example/dl?id=42"
+        assert listing.files[0].name == "Report 2026.pdf"
+        assert listing.files[0].folder == ""
+        assert listing.files[0].size == 1024u64
+        assert listing.files[0].source == "https://files.example/dl?id=42"
+    }
+    let reqs_head = FakeHttpState.recorded(state_head)
+    assert reqs_head.len() == 1
+    assert reqs_head[0].method == .Head
+
+    // HEAD redirect -> filename from final URL path, size 0 when omitted.
+    let state_redir = FakeHttpState.new([
+        scripted(302, [hdr("Location", "https://cdn.example/releases/App%201.0.tar.gz")], ""),
+        scripted(200, [hdr("Content-Type", "application/gzip")], ""),
+    ])
+    defer FakeHttpState.close(move state_redir)
+    provide { FakeHttp(state_redir) } {
+        let listing = list("https://files.example/latest")?
+        assert listing.name == "App 1.0.tar.gz"
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "https://files.example/latest"
+        assert listing.files[0].name == "App 1.0.tar.gz"
+        assert listing.files[0].size == 0u64
+        assert listing.files[0].source == "https://files.example/latest"
+    }
+
+    // Root path without Content-Disposition falls back to "download".
+    let state_fallback = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/octet-stream")], ""),
+    ])
+    defer FakeHttpState.close(move state_fallback)
+    provide { FakeHttp(state_fallback) } {
+        let listing = list("https://files.example/")?
+        assert listing.name == "download"
+        assert listing.files[0].name == "download"
+        assert listing.files[0].size == 0u64
+    }
+
+    // HEAD 405 -> Range GET 206 with Content-Range total (ignores Content-Length: 1).
+    let state_405 = FakeHttpState.new([
+        scripted(405, [], ""),
+        scripted(206, [
+            hdr("Content-Range", "bytes 0-0/98765"),
+            hdr("Content-Length", "1"),
+            hdr("Content-Disposition", "attachment; filename*=UTF-8''archive%20v2.zip"),
+            hdr("Content-Type", "application/zip"),
+        ], "x"),
+    ])
+    defer FakeHttpState.close(move state_405)
+    provide { FakeHttp(state_405) } {
+        let listing = list("https://files.example/get")?
+        assert listing.name == "archive v2.zip"
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "https://files.example/get"
+        assert listing.files[0].name == "archive v2.zip"
+        assert listing.files[0].size == 98765u64
+        assert listing.files[0].source == "https://files.example/get"
+    }
+    let reqs_405 = FakeHttpState.recorded(state_405)
+    assert reqs_405.len() == 2
+    assert reqs_405[0].method == .Head
+    assert reqs_405[1].method == .Get
+    assert downloader.sites.header(reqs_405[1].headers, "range") == .Some("bytes=0-0")
+
+    // Error statuses propagate through status_error.
+    let state_err = FakeHttpState.new([
+        scripted(404, [], ""),
+        scripted(429, [hdr("Retry-After", "30")], ""),
+    ])
+    defer FakeHttpState.close(move state_err)
+    provide { FakeHttp(state_err) } {
+        assert (try list("https://files.example/missing")).err() is .Some(.Broken { .. })
+        assert (try list("https://files.example/busy")).err() is .Some(.Wait { seconds: 30, .. })
+    }
+}
+
+test "rejects html pages unless attachment" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], ""),
+        scripted(200, [
+            hdr("Content-Type", "text/html"),
+            hdr("Content-Disposition", "inline; filename=\"index.html\""),
+        ], ""),
+        scripted(200, [hdr("Content-Type", "application/xhtml+xml")], ""),
+        scripted(200, [
+            hdr("Content-Type", "text/html; charset=utf-8"),
+            hdr("Content-Disposition", "attachment; filename=\"page.html\""),
+            hdr("Content-Length", "512"),
+        ], ""),
+    ])
+    defer FakeHttpState.close(move state)
+    provide { FakeHttp(state) } {
+        let e1 = (try list("https://files.example/page")).err()
+        assert e1 == .Some(.Broken { message: "this link is a web page, not a file" })
+
+        let e2 = (try list("https://files.example/inline")).err()
+        assert e2 == .Some(.Broken { message: "this link is a web page, not a file" })
+
+        let e3 = (try list("https://files.example/xhtml")).err()
+        assert e3 == .Some(.Broken { message: "this link is a web page, not a file" })
+
+        let ok = list("https://files.example/download-page")?
+        assert ok.name == "page.html"
+        assert ok.files.len() == 1
+        assert ok.files[0].name == "page.html"
+        assert ok.files[0].size == 512u64
+        assert ok.files[0].id == "https://files.example/download-page"
+    }
+}
+
+test "fetches direct file with resume" {
+    let state = FakeHttpState.new([
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "efghij"),
+        scripted(200, [
+            hdr("Content-Type", "text/html; charset=utf-8"),
+        ], "<html>error</html>"),
+        scripted(200, [
+            hdr("Content-Type", "text/html; charset=utf-8"),
+            hdr("Content-Disposition", "inline; filename=\"err.html\""),
+        ], "<html>inline error</html>"),
+        scripted(200, [
+            hdr("Content-Type", "text/html; charset=utf-8"),
+            hdr("Content-Disposition", "Attachment; filename=\"page.html\""),
+            hdr("Content-Length", "15"),
+        ], "<html>ok</html>"),
+    ])
+    defer FakeHttpState.close(move state)
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/part", "abcd")?
+        let got = fetch("https://files.example/archive.bin", "/part", { _ => true })?
+        assert got == 10u64
+        assert std.sys.Fs.read_text("/part")? == "abcdefghij"
+
+        // Inline text/html responses fail when allow_html is false.
+        let res = try fetch("https://files.example/html-err", "/other", { _ => true })
+        assert res.err() is .Some(.Failed { .. })
+        let res_inline = try fetch("https://files.example/html-inline", "/other2", { _ => true })
+        assert res_inline.err() is .Some(.Failed { .. })
+
+        // text/html with Content-Disposition: attachment succeeds.
+        let html_bytes = fetch("https://files.example/page.html", "/page.html", { _ => true })?
+        assert html_bytes == 15u64
+        assert std.sys.Fs.read_text("/page.html")? == "<html>ok</html>"
+    }
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 4
+    assert downloader.sites.header(reqs[0].headers, "range") == .Some("bytes=4-")
+}
+
+test "Sites.Live rejects malformed mega/filecrypt URLs instead of falling through to http" {
+    let state = FakeHttpState.new([
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"a.zip\""),
+            hdr("Content-Length", "4"),
+        ], ""),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/zip"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://mega.nz/file/abc") is .None
+            assert downloader.services.Sites.clean("https://mega.co.nz/") is .None
+            assert downloader.services.Sites.clean("https://filecrypt.cc/Container/bad!id") is .None
+            assert downloader.services.Sites.clean("https://filecrypt.to/") is .None
+            assert downloader.services.Sites.clean("ftp://files.example/a.zip") is .None
+
+            let cleaned = downloader.services.Sites.clean("HTTPS://Files.EXAMPLE/a.zip#frag") ?? { assert false; return }
+            assert cleaned == "https://files.example/a.zip"
+            assert downloader.services.Sites.site(cleaned) == "http"
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "a.zip"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == cleaned
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("http", listed.files[0].source, "/out.zip", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.zip")? == "data"
+        }
+    }
+}
+
+test "Sites.Live.is_named_host is false for plain http" {
+    let state = FakeHttpState.new([])
+    defer FakeHttpState.close(move state)
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert !downloader.services.Sites.is_named_host("https://files.example/a.zip")
+            assert !downloader.services.Sites.is_named_host("https://filecrypt.cc/Container/ABC123.html")
+            assert downloader.services.Sites.is_named_host("https://mega.nz/file/abc#KEY")
+        }
+    }
+}

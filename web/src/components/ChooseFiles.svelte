@@ -21,6 +21,7 @@
   const chosen = $derived(pkg.files.filter((f) => isChosen(f)));
   const toStart = $derived(chosen.filter((f) => f.status !== "downloading"));
   const size = $derived(toStart.reduce((sum, f) => sum + f.size, 0));
+  const totalSize = $derived(pkg.files.reduce((sum, f) => sum + f.size, 0));
   const known = $derived(pkg.files.filter((f) => f.known || f.status === "finished").length);
   /** Nobody chose anything in it yet. */
   const isNew = $derived(pkg.files.every((f) => f.status === "offered"));
@@ -81,7 +82,7 @@
       <label class="all">
         <Tick checked={stateOf(pkg.files)} onchange={(value) => choose(pkg.files, value)} />
         <span class="name">All files</span>
-        <span class="size">{bytes(pkg.files.reduce((sum, f) => sum + f.size, 0))}</span>
+        <span class="size">{totalSize === 0 && pkg.files.some((f) => f.status !== "finished") ? "—" : bytes(totalSize)}</span>
       </label>
       {#each folders as folder (folder.name)}
         {#if folders.length > 1}
@@ -99,7 +100,7 @@
             />
             <span class="name" title={file.name}>{file.name}</span>
             {#if note(file)}<span class="note">{note(file)}</span>{/if}
-            <span class="size">{bytes(file.size)}</span>
+            <span class="size">{file.size === 0 && file.status !== "finished" ? "—" : bytes(file.size)}</span>
           </label>
         {/each}
       {/each}
@@ -125,7 +126,7 @@
       disabled={pkg.state === "listing" || (toStart.length === 0 && isNew)}
       onclick={() => attempt(() => chooseFiles(pkg.id, toStart.map((f) => f.id)), true)}
     >
-      {toStart.length > 0 ? `Download ${count(toStart.length, "file")}, ${bytes(size)}` : "Download nothing"}
+      {toStart.length > 0 ? `Download ${count(toStart.length, "file")}${size > 0 ? `, ${bytes(size)}` : ""}` : "Download nothing"}
     </Button>
   {/if}
 </div>

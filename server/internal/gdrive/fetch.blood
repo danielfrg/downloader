@@ -1,0 +1,110 @@
+namespace downloader.gdrive
+
+/// Downloads a Google Drive file for `source` (file ID) to `path` with `Range` resume support,
+/// returning the exact byte count stored on disk.
+/// Uses Drive v3 `alt=media&acknowledgeAbuse=true&supportsAllDrives=true` when `Config.api_key()`
+/// is configured, and falls back to `drive.usercontent.google.com/download` (handling virus-scan
+/// confirmation forms) otherwise.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, Config, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    if !is_id(source) {
+        fail .Broken { message: "what is saved about this file can't be read" }
+    }
+    if Config.api_key() is .Some(key) {
+        let key_enc = downloader.sites.percent_encode(key)
+        let url = "$DRIVE_API/files/$source?alt=media&acknowledgeAbuse=true&supportsAllDrives=true&key=$key_enc"
+        let opts = downloader.sites.DownloadOptions { headers: [], resume: true, allow_html: false }
+        return try {
+            downloader.sites.download(url, path, opts, on_progress)?
+        } catch {
+            downloader.sites.Error.Failed { message } => {
+                if is_drive_api_error_status_message(message) {
+                    fail inspect_api_media_error(url, message)?
+                }
+                fail .Failed { message: message.clone() }
+            }
+            _ => ?,
+        }
+    }
+
+    let target = resolve_public_file(source)?
+    let opts = downloader.sites.DownloadOptions {
+        headers: target.headers,
+        resume: true,
+        allow_html: false,
+    }
+    downloader.sites.download(target.url, path, opts, on_progress)?
+}
+
+priv fn is_drive_api_error_status_message(message: str) -> bool {
+    message == "the server answered with status 403"
+        || message == "the server answered with status 401"
+        || message == "the server answered with status 400"
+}
+
+/// Inspects a Drive v3 `alt=media` error response JSON body without buffering binary 2xx payloads.
+priv fn inspect_api_media_error(start_url: str, fallback_message: str) -> downloader.sites.Error
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let current_url = start_url.clone()
+    let _ = check_url_allowed(current_url)?
+    let hops = 0u64
+
+    loop {
+        let got_status: u16 = 0
+        let got_headers: Vec<downloader.sites.Header> = []
+        let is_redirect = false
+        let err_buf: Vec<u8> = []
+
+        let req = downloader.sites.Request { method: .Get, url: current_url.clone() }
+        downloader.sites.Http.stream(
+            req,
+            { status, resp_headers =>
+                got_status = status
+                got_headers = [h.clone() for h in resp_headers]
+
+                if is_redirect_status(status) && downloader.sites.header(resp_headers, "location") is .Some(_) {
+                    is_redirect = true
+                    return false
+                }
+                if status == 200 || status == 206 {
+                    // Never buffer a binary media payload if a transient error cleared.
+                    return false
+                }
+                true
+            },
+            { chunk =>
+                for b in chunk {
+                    if err_buf.len() >= MAX_ERROR_BYTES { return false }
+                    err_buf.push(b)
+                }
+                true
+            },
+        )?
+
+        if is_redirect {
+            let loc = downloader.sites.header(got_headers, "location")
+                ?? fail .Broken { message: "invalid redirect location" }
+            if hops >= MAX_REDIRECT_HOPS {
+                fail .Failed { message: "too many redirects" }
+            }
+            let next_url = downloader.sites.resolve_url(current_url, loc)
+                ?? fail .Broken { message: "invalid redirect location" }
+            let _ = check_url_allowed(next_url)?
+            current_url = next_url
+            hops += 1
+            continue
+        }
+
+        if got_status == 200 || got_status == 206 {
+            return .Failed { message: fallback_message.clone() }
+        }
+        if (try std.json.Value.parse_bytes(err_buf)) is .Ok(doc) {
+            if (try doc.get("error")) is .Ok(err_obj) {
+                return map_drive_api_error(err_obj, got_status, got_headers)
+            }
+        }
+        return map_http_status(got_status, got_headers)
+    }
+}

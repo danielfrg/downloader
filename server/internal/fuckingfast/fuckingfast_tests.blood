@@ -1,0 +1,237 @@
+namespace downloader.fuckingfast
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "matches links and strips fragment" {
+    assert match_link("https://fuckingfast.co/abc123XYZ#archive.part1.rar")
+        == .Matched { link: "https://fuckingfast.co/abc123XYZ" }
+    assert match_link("http://www.fuckingfast.co/abc123XYZ")
+        == .Matched { link: "https://fuckingfast.co/abc123XYZ" }
+    assert match_link("fuckingfast.co/abc123XYZ/")
+        == .Matched { link: "https://fuckingfast.co/abc123XYZ" }
+    assert match_link("https://fuckingfast.co/abc123XYZ?ref=1#My Archive.rar")
+        == .Matched { link: "https://fuckingfast.co/abc123XYZ" }
+
+    for bad in [
+        "https://fuckingfast.co/",
+        "https://fuckingfast.co",
+        "https://fuckingfast.co/dl/xyz",
+        "https://fuckingfast.co/dl",
+        "https://fuckingfast.co/speedtest",
+        "https://fuckingfast.co/login",
+        "https://fuckingfast.co/abc123XYZ/extra",
+        "https://fuckingfast.co/bad!id",
+        "https://fuckingfast.co/${"a".repeat(65)}",
+    ] {
+        assert match_link(bad) == .Invalid
+    }
+
+    for other in [
+        "",
+        "https://example.com/abc123XYZ",
+        "https://fuckingfast.co.example.com/abc123XYZ",
+    ] {
+        assert match_link(other) == .Other
+    }
+}
+
+test "lists file from html page" {
+    let page_ok = "<!DOCTYPE html><html><head><title>archive.part1.rar</title><meta name=\"title\" content=\"archive.part1.rar\"></head><body><span class=\"text-gray-500\">Size: 1.5 GB | Downloads: 42</span><script>function download() { window.open(\"https://fuckingfast.co/dl/tok123\"); }</script></body></html>"
+    let page_entities = "<!DOCTYPE html><html><head><title>Tom &amp; Jerry.mkv</title></head><body><span class=\"text-gray-500\">Size: 512 MB | Downloads: 1</span></body></html>"
+    let page_404 = "<!DOCTYPE html><html><head><title>Not Found</title><meta name=\"title\" content=\"Not Found\"></head><body><h1>File Not Found Or Deleted</h1></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_ok),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_entities),
+        scripted(404, [hdr("Content-Type", "text/html; charset=utf-8")], page_404),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_404),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://fuckingfast.co/abc123XYZ")?
+        assert listing.name == "archive.part1.rar"
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "abc123XYZ"
+        assert listing.files[0].name == "archive.part1.rar"
+        assert listing.files[0].folder == ""
+        assert listing.files[0].size == 1_610_612_736u64
+        assert listing.files[0].source == "abc123XYZ"
+
+        let unescaped = list("https://fuckingfast.co/ent456")?
+        assert unescaped.name == "Tom & Jerry.mkv"
+        assert unescaped.files[0].id == "ent456"
+        assert unescaped.files[0].size == 536_870_912u64
+
+        assert (try list("https://fuckingfast.co/missing404")).err() is .Some(.Broken { .. })
+        assert (try list("https://fuckingfast.co/missing200")).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 4
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://fuckingfast.co/abc123XYZ"
+    assert reqs[1].url == "https://fuckingfast.co/ent456"
+    assert reqs[2].url == "https://fuckingfast.co/missing404"
+    assert reqs[3].url == "https://fuckingfast.co/missing200"
+}
+
+test "fetches by extracting fresh /dl/ url and streaming with resume" {
+    let page_double = "<!DOCTYPE html><html><head><title>archive.part1.rar</title></head><body><script>window.open(\"https://ads.example.com/pop\"); function download() { window.open(\"https://fuckingfast.co/dl/freshToken_123\"); }</script></body></html>"
+    let page_single = "<!DOCTYPE html><html><head><title>second.bin</title></head><body><script>window.open('https://fuckingfast.co/dl/singleTok_99')</script></body></html>"
+    let page_missing_dl = "<!DOCTYPE html><html><head><title>broken.bin</title></head><body><p>no download button</p></body></html>"
+    let page_404 = "<!DOCTYPE html><html><head><title>Not Found</title></head><body><h1>File Not Found Or Deleted</h1></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_double),
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "efghij"),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_single),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_missing_dl),
+        scripted(404, [hdr("Content-Type", "text/html; charset=utf-8")], page_404),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/part", "abcd")?
+        let got = fetch("abc123XYZ", "/part", { _ => true })?
+        assert got == 10u64
+        assert std.sys.Fs.read_text("/part")? == "abcdefghij"
+
+        let got2 = fetch("single99", "/second", { _ => true })?
+        assert got2 == 4u64
+        assert std.sys.Fs.read_text("/second")? == "data"
+
+        let no_dl = (try fetch("nodl123", "/nodl", { _ => true })).err()
+        assert no_dl is .Some(.Failed { .. })
+
+        let gone = (try fetch("gone404", "/gone", { _ => true })).err()
+        assert gone is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 6
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://fuckingfast.co/abc123XYZ"
+    assert reqs[1].method == .Get
+    assert reqs[1].url == "https://fuckingfast.co/dl/freshToken_123"
+    assert downloader.sites.header(reqs[1].headers, "range") == .Some("bytes=4-")
+    assert reqs[2].url == "https://fuckingfast.co/single99"
+    assert reqs[3].url == "https://fuckingfast.co/dl/singleTok_99"
+    assert reqs[4].url == "https://fuckingfast.co/nodl123"
+    assert reqs[5].url == "https://fuckingfast.co/gone404"
+}
+
+test "Sites.Live wires fuckingfast as a named host and rejects invalid links" {
+    let page = "<!DOCTYPE html><html><head><title>demo.bin</title></head><body><span class=\"text-gray-500\">Size: 4 B | Downloads: 1</span><script>window.open(\"https://fuckingfast.co/dl/demoToken\")</script></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://fuckingfast.co/dl/xyz") is .None
+            assert downloader.services.Sites.clean("https://fuckingfast.co/") is .None
+            let cleaned = downloader.services.Sites.clean("https://fuckingfast.co/abc123XYZ#demo.bin") ?? { assert false; return }
+            assert cleaned == "https://fuckingfast.co/abc123XYZ"
+            assert downloader.services.Sites.site(cleaned) == "fuckingfast"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "demo.bin"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "abc123XYZ"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("fuckingfast", listed.files[0].source, "/out.bin", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.bin")? == "data"
+        }
+    }
+}

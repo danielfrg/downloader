@@ -16,3 +16,24 @@ test "links to containers are read" {
         assert clean(bad) is .None
     }
 }
+
+test "match_link distinguishes valid, malformed Filecrypt links, and other hosts" {
+    assert match_link("https://filecrypt.cc/Container/ABCDEF0123.html") == .Matched { link: "https://filecrypt.cc/Container/ABCDEF0123.html" }
+    assert match_link("http://www.filecrypt.co/Container/ABCDEF0123") == .Matched { link: "https://filecrypt.cc/Container/ABCDEF0123.html" }
+    for bad_fc in [
+        "https://filecrypt.cc/Container/bad!id",
+        "https://filecrypt.cc/",
+        "https://filecrypt.cc",
+        "https://filecrypt.to/Link/ABCDEF0123.html",
+        "https://filecrypt.co/Container/",
+    ] {
+        assert match_link(bad_fc) == .Invalid
+    }
+    for other in [
+        "",
+        "https://example.com/file.zip",
+        "https://filecrypt.cc.example.com/Container/ABCDEF0123.html",
+    ] {
+        assert match_link(other) == .Other
+    }
+}

@@ -1,0 +1,12 @@
+namespace downloader.dropbox
+
+/// Streams a Dropbox shared file or folder `.zip` to `path` with redirect and resume support,
+/// returning the exact byte count written.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    let parsed = Link.parse(source) ?? fail .Broken { message: "what is saved about this file can't be read" }
+    let url = parsed.url()
+    let opts = downloader.sites.DownloadOptions { headers: [], resume: true, allow_html: false }
+    downloader.sites.download(url, path, opts, on_progress)?
+}

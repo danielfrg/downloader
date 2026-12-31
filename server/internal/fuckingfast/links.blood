@@ -1,0 +1,98 @@
+/// FuckingFast (https://fuckingfast.co).
+namespace downloader.fuckingfast
+
+const BASE: str = "https://fuckingfast.co"
+const MAX_ID: u64 = 64
+
+/// A link to a file on FuckingFast.
+@derive(Eq, Show)
+struct Link {
+    id: str,
+}
+
+fn Link.url(link: Link) -> str {
+    "$BASE/${link.id}"
+}
+
+/// Strips a FuckingFast host prefix (with optional scheme and `www.`), returning the remainder after `/`,
+/// an empty string when the host is present without a valid `/path`, or `.None` for other hosts.
+fn strip_host(text: str) -> Option<str> {
+    let rest = text.trim()
+    let lower = std.text.ascii_lower_str(rest)
+    let off = 0u64
+    if lower.starts_with("https://") { off = 8 }
+    else if lower.starts_with("http://") { off = 7 }
+    if lower[off..lower.len()].starts_with("www.") { off += 4 }
+    let after_prefix: view str = lower[off..lower.len()]
+    let host = "fuckingfast.co"
+    if after_prefix.starts_with(host) {
+        let after_host = off + host.len()
+        if after_host == rest.len() { return .Some("") }
+        let next = rest.byte(after_host)
+        if next == '/' { return .Some(rest[after_host + 1..rest.len()].clone()) }
+        if next == '?' || next == '#' || next == ':' { return .Some("") }
+    }
+    .None
+}
+
+fn parse_path(raw: str) -> Option<Link> {
+    if raw.is_empty() { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return .None }
+    }
+    let before_frag = if (try raw.find("#")) is .Ok(hash) {
+        raw[0..hash].clone()
+    } else {
+        raw.clone()
+    }
+    for i in 0..before_frag.len() {
+        if before_frag.byte(i) == ' ' { return .None }
+    }
+    let clean_path = if (try before_frag.find("?")) is .Ok(q) {
+        before_frag[0..q].clone()
+    } else {
+        before_frag
+    }
+    while clean_path.ends_with("/") {
+        clean_path = clean_path[0..clean_path.len() - 1].clone()
+    }
+    if clean_path.is_empty() || clean_path.contains("/") { return .None }
+    if !is_id(clean_path) || is_reserved_path(clean_path) { return .None }
+    .Some(Link { id: clean_path })
+}
+
+fn Link.parse(text: str) -> Option<Link> {
+    let raw = strip_host(text) ?? return .None
+    parse_path(raw)
+}
+
+fn is_id(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_ID { return false }
+    for c in text.chars() {
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !good { return false }
+    }
+    true
+}
+
+fn is_reserved_path(segment: str) -> bool {
+    match std.text.ascii_lower_str(segment) {
+        "dl" | "f" | "static" | "speedtest" | "help" | "privacy" | "terms"
+        | "contact" | "login" | "register" | "logout" | "about" | "faq" | "api" => true,
+        _ => false,
+    }
+}
+
+/// Classifies `text` as a valid FuckingFast file link (`.Matched`), a malformed link on the
+/// FuckingFast host (`.Invalid`), or a link belonging to another site (`.Other`).
+pub fn match_link(text: str) -> downloader.sites.LinkMatch {
+    let raw = strip_host(text) ?? return .Other
+    let link = parse_path(raw) ?? return .Invalid
+    .Matched { link: link.url() }
+}
+
+/// A link the way we write it, so the same thing always has the same link. `.None` when it isn't one.
+pub fn clean(text: str) -> Option<str> {
+    if match_link(text) is .Matched { link } { .Some(link.clone()) } else { .None }
+}

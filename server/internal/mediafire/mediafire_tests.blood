@@ -1,0 +1,380 @@
+namespace downloader.mediafire
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "matches file and folder variants and claims host" {
+    assert match_link("https://www.mediafire.com/file/qk123/name.zip/file") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+    assert match_link("https://www.mediafire.com/download/qk123") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+    assert match_link("https://www.mediafire.com/view/qk123") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+    assert match_link("https://www.mediafire.com/?qk123") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+    assert match_link("http://mediafire.com/file_premium/qk123/name.zip") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+    assert match_link("https://www.mediafire.com/download.php?qk123") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+    assert match_link("https://www.mediafire.com/view/?qk123") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+    assert match_link("mediafire.com/file/qk123") == .Matched { link: "https://www.mediafire.com/file/qk123" }
+
+    assert match_link("https://www.mediafire.com/folder/fk999/MyFolder") == .Matched { link: "https://www.mediafire.com/folder/fk999" }
+    assert match_link("https://www.mediafire.com/?sharekey=fk999") == .Matched { link: "https://www.mediafire.com/folder/fk999" }
+    assert match_link("http://mediafire.com/folder/fk999") == .Matched { link: "https://www.mediafire.com/folder/fk999" }
+
+    for bad in [
+        "https://www.mediafire.com/upgrade/",
+        "https://www.mediafire.com/",
+        "https://www.mediafire.com",
+        "https://www.mediafire.com/file/",
+        "https://www.mediafire.com/folder/",
+        "https://www.mediafire.com/?sharekey=",
+        "https://www.mediafire.com/?foo=bar",
+        "https://www.mediafire.com/file/bad!key",
+    ] {
+        assert match_link(bad) == .Invalid
+    }
+
+    for other in [
+        "",
+        "https://example.com/file/qk123",
+        "https://mediafire.com.example.com/file/qk123",
+    ] {
+        assert match_link(other) == .Other
+    }
+}
+
+test "lists folder with pagination and subfolders" {
+    let state = FakeHttpState.new([
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"folder/get_info\",\"folder_info\":{\"folderkey\":\"fk999\",\"name\":\"MyFolder\",\"file_count\":\"2\",\"folder_count\":\"1\"},\"result\":\"Success\"}}",
+        ),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"folder/get_content\",\"folder_content\":{\"content_type\":\"files\",\"chunk_number\":\"1\",\"more_chunks\":\"yes\",\"files\":[{\"quickkey\":\"qk1\",\"filename\":\"part1.zip\",\"size\":\"1024\"}]},\"result\":\"Success\"}}",
+        ),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"folder/get_content\",\"folder_content\":{\"content_type\":\"files\",\"chunk_number\":\"2\",\"more_chunks\":\"no\",\"files\":[{\"quickkey\":\"qk2\",\"filename\":\"part2.zip\",\"size\":2048}]},\"result\":\"Success\"}}",
+        ),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"folder/get_content\",\"folder_content\":{\"content_type\":\"folders\",\"chunk_number\":\"1\",\"more_chunks\":\"no\",\"folders\":[{\"folderkey\":\"subfk1\",\"name\":\"Extras\",\"file_count\":\"1\",\"folder_count\":\"0\"}]},\"result\":\"Success\"}}",
+        ),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"folder/get_content\",\"folder_content\":{\"content_type\":\"files\",\"chunk_number\":\"1\",\"more_chunks\":\"no\",\"files\":[{\"quickkey\":\"qk3\",\"filename\":\"bonus.mkv\",\"size\":\"4096\"}]},\"result\":\"Success\"}}",
+        ),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://www.mediafire.com/folder/fk999")?
+        assert listing.name == "MyFolder"
+        assert listing.files.len() == 3
+
+        assert listing.files[0].id == "qk1"
+        assert listing.files[0].name == "part1.zip"
+        assert listing.files[0].folder == "MyFolder"
+        assert listing.files[0].size == 1024u64
+        assert listing.files[0].source == "qk1"
+
+        assert listing.files[1].id == "qk2"
+        assert listing.files[1].name == "part2.zip"
+        assert listing.files[1].folder == "MyFolder"
+        assert listing.files[1].size == 2048u64
+        assert listing.files[1].source == "qk2"
+
+        assert listing.files[2].id == "qk3"
+        assert listing.files[2].name == "bonus.mkv"
+        assert listing.files[2].folder == "MyFolder/Extras"
+        assert listing.files[2].size == 4096u64
+        assert listing.files[2].source == "qk3"
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 5
+    assert reqs[0].url == "https://www.mediafire.com/api/1.5/folder/get_info.php?folder_key=fk999&response_format=json"
+    assert reqs[1].url == "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=fk999&content_type=files&chunk=1&response_format=json"
+    assert reqs[2].url == "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=fk999&content_type=files&chunk=2&response_format=json"
+    assert reqs[3].url == "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=fk999&content_type=folders&chunk=1&response_format=json"
+    assert reqs[4].url == "https://www.mediafire.com/api/1.5/folder/get_content.php?folder_key=subfk1&content_type=files&chunk=1&response_format=json"
+}
+
+test "lists single file and detects offline" {
+    let state = FakeHttpState.new([
+        // Case 1: file/get_info.php returns exact byte size and filename
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"file/get_info\",\"file_info\":{\"quickkey\":\"qk123\",\"filename\":\"archive.zip\",\"size\":\"5242880\"},\"result\":\"Success\"}}",
+        ),
+        // Case 2: file/get_info.php fails with 500 -> HTML page fallback parses filename + human size
+        scripted(500, [hdr("Content-Type", "text/plain")], "internal error"),
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><body><div class=\"filename\">Report &amp; Notes.pdf</div><ul><li>File size: <span>1.5 MB</span></li></ul></body></html>",
+        ),
+        // Case 3: file/get_info.php returns API error 110 (offline / unknown quickkey) -> .Broken
+        scripted(
+            404,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"file/get_info\",\"message\":\"Unknown or Invalid QuickKey\",\"error\":110,\"result\":\"Error\"}}",
+        ),
+        // Case 4: file/get_info.php 500 -> HTML fallback returns error page -> .Broken
+        scripted(500, [hdr("Content-Type", "text/plain")], "internal error"),
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><body><h2 class=\"error_msg_title notranslate\">Invalid or Deleted File.</h2></body></html>",
+        ),
+        // Case 5: password-protected file in API -> .Broken
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"file/get_info\",\"file_info\":{\"quickkey\":\"qklocked\",\"filename\":\"secret.zip\",\"size\":\"100\",\"password_protected\":\"yes\"},\"result\":\"Success\"}}",
+        ),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let l1 = list("https://www.mediafire.com/file/qk123")?
+        assert l1.name == "archive.zip"
+        assert l1.files.len() == 1
+        assert l1.files[0].id == "qk123"
+        assert l1.files[0].name == "archive.zip"
+        assert l1.files[0].folder == ""
+        assert l1.files[0].size == 5_242_880u64
+        assert l1.files[0].source == "qk123"
+
+        let l2 = list("https://www.mediafire.com/file/qkhtml1")?
+        assert l2.name == "Report & Notes.pdf"
+        assert l2.files.len() == 1
+        assert l2.files[0].id == "qkhtml1"
+        assert l2.files[0].name == "Report & Notes.pdf"
+        assert l2.files[0].size == 1_572_864u64
+        assert l2.files[0].source == "qkhtml1"
+
+        assert (try list("https://www.mediafire.com/file/qkmissing")).err() is .Some(.Broken { .. })
+        assert (try list("https://www.mediafire.com/file/qkgone")).err() is .Some(.Broken { .. })
+        assert (try list("https://www.mediafire.com/file/qklocked")).err() is .Some(.Broken { .. })
+    }
+}
+
+test "fetches via base64 data-scrambled-url or direct href" {
+    let state = FakeHttpState.new([
+        // Path A: data-scrambled-url base64 ("https://download1.example.com/scrambled.bin") + Range resume
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><body><a id=\"downloadButton\" aria-label=\"Download file\" href=\"#\" data-scrambled-url=\"aHR0cHM6Ly9kb3dubG9hZDEuZXhhbXBsZS5jb20vc2NyYW1ibGVkLmJpbg==\">Download</a></body></html>",
+        ),
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "efghij"),
+        // Path B: direct href on aria-label="Download file" (even with inline CSS referencing .error_msg_title)
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><head><style>.error_msg_title{color:red}</style></head><body><a class=\"input popsok\" aria-label=\"Download file\" href=\"https://download2.example.com/direct.bin?a=1&amp;b=2\" id=\"downloadButton\">Download</a></body></html>",
+        ),
+        scripted(200, [
+            hdr("Content-Length", "5"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "hello"),
+        // Path C: password form -> .Broken
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><body><form name=\"form_password\" method=\"post\"><input type=\"password\" name=\"downloadp\"></form></body></html>",
+        ),
+        // Path D: rate-limit captcha page -> .Wait
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><body><form name=\"form_captcha\"><div class=\"g-recaptcha\"></div></form></body></html>",
+        ),
+        // Path E: offline error page redirect -> .Broken
+        scripted(302, [hdr("Location", "/error.php?errno=320&origin=download")], ""),
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><body><h2 class=\"error_msg_title notranslate\">Invalid or Deleted File.</h2></body></html>",
+        ),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/part", "abcd")?
+        let got_a = fetch("qk123", "/part", { _ => true })?
+        assert got_a == 10u64
+        assert std.sys.Fs.read_text("/part")? == "abcdefghij"
+
+        let got_b = fetch("qk456", "/direct", { _ => true })?
+        assert got_b == 5u64
+        assert std.sys.Fs.read_text("/direct")? == "hello"
+
+        assert (try fetch("qkpw", "/pw", { _ => true })).err() is .Some(.Broken { .. })
+        assert (try fetch("qkcap", "/cap", { _ => true })).err() is .Some(.Wait { .. })
+        assert (try fetch("qkgone", "/gone", { _ => true })).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 8
+    assert reqs[0].url == "https://www.mediafire.com/file/qk123"
+    assert reqs[1].url == "https://download1.example.com/scrambled.bin"
+    assert downloader.sites.header(reqs[1].headers, "range") == .Some("bytes=4-")
+    assert reqs[2].url == "https://www.mediafire.com/file/qk456"
+    assert reqs[3].url == "https://download2.example.com/direct.bin?a=1&b=2"
+}
+
+test "guards against folder cycles and enforces MAX_DEPTH" {
+    let responses: Vec<Scripted> = [
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"folder/get_info\",\"folder_info\":{\"folderkey\":\"root0\",\"name\":\"root0\",\"file_count\":\"0\",\"folder_count\":\"2\"},\"result\":\"Success\"}}",
+        ),
+    ]
+    for depth in 0u64..MAX_DEPTH {
+        let next = "d${depth + 1}"
+        let cycle_entry = if depth == 0 { "{\"folderkey\":\"root0\",\"name\":\"Loop\",\"file_count\":\"0\",\"folder_count\":\"1\"}," } else { "" }
+        let fc = if depth + 1 == MAX_DEPTH { "1" } else { "0" }
+        let body = "{\"response\":{\"action\":\"folder/get_content\",\"folder_content\":{\"content_type\":\"folders\",\"chunk_number\":\"1\",\"more_chunks\":\"no\",\"folders\":[$cycle_entry{\"folderkey\":\"$next\",\"name\":\"$next\",\"file_count\":\"$fc\",\"folder_count\":\"1\"}]},\"result\":\"Success\"}}"
+        responses.push(scripted(200, [hdr("Content-Type", "application/json")], body))
+    }
+    responses.push(scripted(
+        200,
+        [hdr("Content-Type", "application/json")],
+        "{\"response\":{\"action\":\"folder/get_content\",\"folder_content\":{\"content_type\":\"files\",\"chunk_number\":\"1\",\"more_chunks\":\"no\",\"files\":[{\"quickkey\":\"qk64\",\"filename\":\"leaf.bin\",\"size\":\"12\"}]},\"result\":\"Success\"}}",
+    ))
+
+    let state = FakeHttpState.new(move responses)
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://www.mediafire.com/folder/root0")?
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "qk64"
+        assert listing.files[0].name == "leaf.bin"
+    }
+
+    // 1 get_info(root0) + 64 get_content(folders) for root0..d63 + 1 get_content(files) for d64; d64's subfolders and self-loop never fetched.
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 1 + MAX_DEPTH + 1
+}
+
+test "Sites.Live wires mediafire as a named host and rejects invalid mediafire links" {
+    let state = FakeHttpState.new([
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"response\":{\"action\":\"file/get_info\",\"file_info\":{\"quickkey\":\"qk123\",\"filename\":\"demo.bin\",\"size\":\"4\"},\"result\":\"Success\"}}",
+        ),
+        scripted(
+            200,
+            [hdr("Content-Type", "text/html")],
+            "<html><body><a aria-label=\"Download file\" href=\"https://download1.example.com/demo.bin\">Download</a></body></html>",
+        ),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://www.mediafire.com/upgrade/") is .None
+            let cleaned = downloader.services.Sites.clean("https://www.mediafire.com/file/qk123/demo.bin/file") ?? { assert false; return }
+            assert cleaned == "https://www.mediafire.com/file/qk123"
+            assert downloader.services.Sites.site(cleaned) == "mediafire"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "demo.bin"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "qk123"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("mediafire", listed.files[0].source, "/out.bin", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.bin")? == "data"
+        }
+    }
+}

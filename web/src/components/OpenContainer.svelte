@@ -29,7 +29,7 @@
 <div data-slot="stack">
   <DialogTitle>{pkg.folder || pkg.name || "Open the page"}</DialogTitle>
   <DialogDescription>
-    Solve the captcha there, pick Mega if there are several mirrors, and copy the links into the box below.
+    Solve the captcha there, pick any supported mirror if there are several, and copy the links into the box below.
   </DialogDescription>
 </div>
 <div>
@@ -47,7 +47,7 @@
     id="container-links"
     rows={3}
     aria-invalid={error ? "true" : undefined}
-    placeholder="https://mega.nz/file/…"
+    placeholder="https://mega.nz/file/… or another supported link"
     bind:value={text}
   />
 </div>

@@ -1,0 +1,244 @@
+namespace downloader.gofile
+
+/// Maximum subfolder recursion depth when listing nested Gofile folders.
+const MAX_DEPTH: u64 = 64
+
+/// What is needed to download a file later: `RemoteFile.source`.
+/// Deliberately omits expiring guest tokens and direct CDN links.
+@derive(std.Json, Eq, Show)
+struct Source {
+    folder_id: str,
+    file_id: str,
+}
+
+/// Lists a Gofile `/d/{id}` folder (recursing into nested subfolders up to `MAX_DEPTH`)
+/// or direct file entry via the Gofile JSON API.
+pub fn list(link: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let parsed = Link.parse(link) ?? fail .Broken { message: "this isn't a link to a folder on Gofile" }
+    let token = create_guest_token()?
+    let root = get_content(parsed.id, token)?
+
+    if json_str(root, "type") == "file" {
+        let raw_fid = json_str(root, "id")
+        let fid = if is_id(raw_fid) { raw_fid } else { parsed.id.clone() }
+        let fname = json_str(root, "name")
+        if fname.is_empty() { fail .Failed { message: "Gofile sent no file name" } }
+        let fsize = json_u64(root, "size")
+        let file = downloader.sites.RemoteFile {
+            id: fid.clone(),
+            name: fname.clone(),
+            folder: "",
+            size: fsize,
+            source: std.json.encode(Source { folder_id: parsed.id, file_id: fid }),
+        }
+        return downloader.sites.Listing { name: fname, files: [file] }
+    }
+
+    let raw_title = json_str(root, "name").trim().clone()
+    let title = if raw_title.is_empty() { parsed.id.clone() } else { raw_title }
+    let root_folder = sanitize_folder(title)
+
+    let files: Vec<downloader.sites.RemoteFile> = []
+    let visited: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    visited.insert(parsed.id.clone(), true)
+    let root_uuid = json_str(root, "id")
+    if !root_uuid.is_empty() { visited.insert(root_uuid, true) }
+
+    collect_children(root, parsed.id, root_folder, token, 0u64, mut visited, mut files)?
+    downloader.sites.Listing { name: title, files }
+}
+
+priv fn collect_children(
+    data: std.json.Value,
+    folder_id: str,
+    folder_path: str,
+    token: str,
+    depth: u64,
+    mut visited: std.BTreeMap<str, bool>,
+    mut files: Vec<downloader.sites.RemoteFile>,
+) needs { downloader.sites.Http } fails { downloader.sites.Error } {
+    for child in children_items(data) {
+        let kind = json_str(child, "type")
+        if kind == "file" {
+            let fid = json_str(child, "id")
+            if !is_id(fid) { continue }
+            let fname = json_str(child, "name")
+            if fname.is_empty() { continue }
+            let fsize = json_u64(child, "size")
+            files.push(downloader.sites.RemoteFile {
+                id: fid.clone(),
+                name: fname,
+                folder: folder_path.clone(),
+                size: fsize,
+                source: std.json.encode(Source { folder_id: folder_id.clone(), file_id: fid }),
+            })
+        } else if kind == "folder" {
+            if depth >= MAX_DEPTH { continue }
+            let raw_id = json_str(child, "id")
+            let raw_code = json_str(child, "code")
+            let sub_id = if is_id(raw_id) { raw_id } else { raw_code.clone() }
+            if !is_id(sub_id) { continue }
+            if visited.get_cloned(sub_id) is .Some(_) { continue }
+            if !raw_code.is_empty() && visited.get_cloned(raw_code) is .Some(_) { continue }
+            visited.insert(sub_id.clone(), true)
+            if !raw_code.is_empty() { visited.insert(raw_code, true) }
+
+            let sub_data = get_content(sub_id, token)?
+            let sub_uuid = json_str(sub_data, "id")
+            if !sub_uuid.is_empty() { visited.insert(sub_uuid, true) }
+
+            let raw_name = json_str(child, "name").trim().clone()
+            let sub_name = if !raw_name.is_empty() {
+                raw_name
+            } else {
+                let data_name = json_str(sub_data, "name").trim().clone()
+                if !data_name.is_empty() { data_name } else { sub_id.clone() }
+            }
+            let segment = sanitize_folder(sub_name)
+            let sub_path = if folder_path.is_empty() { segment } else { "$folder_path/$segment" }
+            collect_children(sub_data, sub_id, sub_path, token, depth + 1, mut visited, mut files)?
+        }
+    }
+}
+
+/// Mints a fresh anonymous guest account token via `POST /accounts`.
+fn create_guest_token() -> str
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let req = downloader.sites.Request {
+        method: .Post,
+        url: "$API/accounts",
+        body: .Some("{}"),
+        content_type: .Some("application/json"),
+    }
+    let (_, resp) = downloader.sites.request_follow(req)?
+    let doc = parse_api_response(resp)?
+    let data = doc.get("data") ?? fail .Failed { message: "Gofile sent no account data" }
+    let token = json_str(data, "token")
+    if token.is_empty() { fail .Failed { message: "Gofile sent no guest token" } }
+    token
+}
+
+/// Fetches content metadata via `GET /contents/{content_id}` using `Authorization: Bearer`
+/// and `X-Website-Token`. Checks access gates (`canAccess`, password, public, expiry).
+fn get_content(content_id: str, token: str) -> std.json.Value
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let req = downloader.sites.Request {
+        method: .Get,
+        url: "$API/contents/$content_id",
+        headers: [
+            downloader.sites.Header { name: "Authorization", value: "Bearer $token" },
+            downloader.sites.Header { name: "X-Website-Token", value: WEBSITE_TOKEN },
+        ],
+    }
+    let (_, resp) = downloader.sites.request_follow(req)?
+    let doc = parse_api_response(resp)?
+    let data = doc.get("data") ?? fail .Failed { message: "Gofile sent no content data" }
+    let .Object { .. } = data else { fail .Failed { message: "Gofile sent no content data" } }
+    check_access_gates(data)?
+    data
+}
+
+priv fn parse_api_response(resp: downloader.sites.Response) -> std.json.Value
+    fails { downloader.sites.Error } {
+    if (try std.json.Value.parse_bytes(resp.body)) is .Ok(doc) {
+        let api_status = json_str(doc, "status")
+        if !api_status.is_empty() && api_status != "ok" {
+            fail map_api_error(api_status, resp.status, resp.headers)
+        }
+        if resp.status != 200 {
+            fail downloader.sites.status_error(resp.status, resp.headers)
+        }
+        if api_status != "ok" {
+            fail .Failed { message: "Gofile sent an unexpected response" }
+        }
+        return doc
+    }
+    if resp.status != 200 {
+        fail downloader.sites.status_error(resp.status, resp.headers)
+    }
+    fail .Failed { message: "Gofile sent something that isn't JSON" }
+}
+
+priv fn map_api_error(api_status: str, http_status: u16, headers: [downloader.sites.Header]) -> downloader.sites.Error {
+    match api_status {
+        "error-notFound" => .Broken { message: "it isn't on Gofile anymore" },
+        "error-notPublic" => .Broken { message: "this Gofile folder is not public" },
+        "error-notPremium" => .Broken { message: "Gofile requires a premium account for this content" },
+        "error-passwordRequired" | "error-passwordWrong" => .Broken { message: "this Gofile folder is password-protected" },
+        "error-rateLimit" => downloader.sites.status_error(429, headers),
+        "error-token" | "error-wrongToken" | "error-accountId" => .Failed { message: "Gofile rejected the session token" },
+        _ => {
+            if http_status != 200 {
+                downloader.sites.status_error(http_status, headers)
+            } else {
+                .Failed { message: "Gofile answered with $api_status" }
+            }
+        }
+    }
+}
+
+priv fn check_access_gates(data: std.json.Value) fails { downloader.sites.Error } {
+    let pw_status = json_str(data, "passwordStatus")
+    if pw_status == "passwordRequired" || pw_status == "passwordWrong" {
+        fail .Broken { message: "this Gofile folder is password-protected" }
+    }
+    if json_bool(data, "password") is .Some(true) && pw_status != "passwordOk" {
+        fail .Broken { message: "this Gofile folder is password-protected" }
+    }
+    if json_bool(data, "canAccess") is .Some(false) {
+        if json_bool(data, "public") is .Some(false) {
+            fail .Broken { message: "this Gofile folder is not public" }
+        }
+        if json_bool(data, "expire") is .Some(true) {
+            fail .Broken { message: "this Gofile link has expired" }
+        }
+        fail .Broken { message: "this Gofile folder cannot be accessed" }
+    }
+}
+
+/// Extracts `data.children` entries whether encoded as an object map (Gofile's live wire format)
+/// or as a JSON array.
+fn children_items(data: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = data.get("children") ?? return out
+    match found {
+        .Object { values, .. } => {
+            for i in 0..values.len() { out.push(values[i].clone()) }
+        }
+        .List { items } => {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn json_str(doc: std.json.Value, key: str) -> str {
+    if (try doc.get(key)) is .Ok(v) { v.as_str() ?? "" } else { "" }
+}
+
+fn json_u64(doc: std.json.Value, key: str) -> u64 {
+    if (try doc.get(key)) is .Ok(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+}
+
+fn json_bool(doc: std.json.Value, key: str) -> Option<bool> {
+    if (try doc.get(key)) is .Ok(v) { v.as_bool() } else { .None }
+}
+
+priv fn sanitize_folder(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len())
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c < ' ' || c == '\u{7f}' {
+            out.push_str("_")
+        } else {
+            out.push_char(c)
+        }
+    }
+    let clean = out.finish().trim().clone()
+    if clean.is_empty() || clean == "." || clean == ".." { return "_" }
+    clean
+}

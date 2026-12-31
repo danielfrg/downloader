@@ -2,13 +2,14 @@
 
 A self-hosted download manager written in Blood, with a web UI, a JSON API and an MCP endpoint.
 
-It downloads files and folders from Mega. Adding a link shows its files, and nothing is
-downloaded until you choose some. Adding a folder again, or "Check for new", has only the files chosen that
-weren't downloaded before, even when those were moved away. See [PLAN.md](PLAN.md) for what
-comes next.
+It downloads files and folders from Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire,
+1fichier, Google Drive, Filecrypt containers, and direct HTTP/HTTPS file links. Adding a link shows its
+files, and nothing is downloaded until you choose some. Adding a folder again, or "Check for new", has only
+the files chosen that weren't downloaded before, even when those were moved away. See [PLAN.md](PLAN.md)
+for what comes next.
 
-Links can be given a name, like `my-show`: their files go in a folder called that, in the place of Mega's own
-folder. Names have only lowercase letters, numbers and single dashes, and several links can have the same one.
+Links can be given a name, like `my-show`: their files go in a folder called that, in the place of the site's
+own folder. Names have only lowercase letters, numbers and single dashes, and several links can have the same one.
 
 ## Run it
 
@@ -60,6 +61,7 @@ Environment variables, which `just` also reads from a `.env` file:
 | `DOWNLOADER_DIR` | `../data/downloads` | Where the files go |
 | `DOWNLOADER_DATABASE` | `../data/downloader.db` | The SQLite file that remembers what was added and downloaded |
 | `DOWNLOADER_WEB` | `../web/dist` | The folder with the built web client |
+| `DOWNLOADER_GDRIVE_API_KEY` | *(unset)* | Optional Google Drive API v3 key for listing and downloading Drive links; public endpoints are used when unset |
 
 Moving files away or changing `DOWNLOADER_DIR` later is fine: a finished file is recognized by what the
 site calls it, not by where it is.

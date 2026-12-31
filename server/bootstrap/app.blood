@@ -1,11 +1,11 @@
 namespace downloader.bootstrap
 
 /// The app: the routes, the handlers that answer them and the services the handlers use.
-/// `main` adds what depends on the settings: the database, the downloads folder and the frontend.
+/// `main` adds what depends on the settings: the database, the downloads folder, the frontend, and optional site credentials.
 pub bundle App = {
     http.Exchange.FromApp, downloader.routes.OwnPages, downloader.routes.Web.App, WebHandlers, ApiHandlers,
     downloader.handlers.mcp.AppTools, downloader.services.Status.Live, downloader.services.Progress.InMemory,
-    downloader.services.Sites.Live, downloader.mega.Api.Live, http.tls.Live, http.DnsLookup,
+    downloader.services.Sites.Live, downloader.sites.Http.Live, downloader.mega.Api.Live, http.tls.Live, http.DnsLookup,
 }
 
 /// Sends each web route to its handler.

@@ -38,9 +38,9 @@
               {row.name}
             </button>
           </TableCell>
-          <TableCell align="end">{row.chosen > 0 ? bytes(row.size) : ""}</TableCell>
+          <TableCell align="end">{row.chosen > 0 ? (row.size === 0 && row.status !== "finished" ? "—" : bytes(row.size)) : ""}</TableCell>
           <TableCell>
-            {#if row.chosen > 0}<ProgressBar done={row.done} size={row.size} label={row.name} />{/if}
+            {#if row.chosen > 0}<ProgressBar done={row.done} size={row.size} label={row.name} active={row.status === "downloading"} finished={row.status === "finished"} />{/if}
           </TableCell>
           <TableCell>
             {#if row.status === "choosing" || row.status === "opening"}
@@ -53,7 +53,7 @@
           </TableCell>
           <TableCell align="end">{row.chosen > 0 ? `${row.finished}/${row.chosen}` : ""}</TableCell>
           <TableCell align="end">{row.speed > 0 ? `${bytes(row.speed)}/s` : ""}</TableCell>
-          <TableCell align="end">{row.speed > 0 ? duration((row.size - row.done) / row.speed) : ""}</TableCell>
+          <TableCell align="end">{row.speed > 0 && row.size > 0 && row.done < row.size ? duration((row.size - row.done) / row.speed) : ""}</TableCell>
         </TableRow>
       {/each}
     </TableBody>

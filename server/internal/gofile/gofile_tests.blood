@@ -1,0 +1,308 @@
+namespace downloader.gofile
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "matches gofile folder links and claims host" {
+    assert match_link("https://gofile.io/d/AbC123") == .Matched { link: "https://gofile.io/d/AbC123" }
+    assert match_link("http://www.gofile.io/d/AbC123?x=1") == .Matched { link: "https://gofile.io/d/AbC123" }
+    assert match_link("gofile.io/d/AbC123/") == .Matched { link: "https://gofile.io/d/AbC123" }
+    assert match_link("https://gofile.io/d/AbC123#frag") == .Matched { link: "https://gofile.io/d/AbC123" }
+    assert match_link("https://gofile.io/d/00000000-0000-4000-8000-000000000001") == .Matched { link: "https://gofile.io/d/00000000-0000-4000-8000-000000000001" }
+
+    for bad in [
+        "https://gofile.io/home",
+        "https://gofile.io/",
+        "https://gofile.io",
+        "https://gofile.io/d/",
+        "https://gofile.io/d/bad!id",
+        "https://gofile.io/d/AbC123/extra",
+        "https://gofile.io/d/${"a".repeat(65)}",
+    ] {
+        assert match_link(bad) == .Invalid
+    }
+
+    for other in [
+        "",
+        "https://example.com/d/AbC123",
+        "https://gofile.io.example.com/d/AbC123",
+    ] {
+        assert match_link(other) == .Other
+    }
+}
+
+test "lists folder and nested subfolders recursively" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"guest-tok-1\"}}"),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"status\":\"ok\",\"data\":{\"id\":\"AbC123\",\"type\":\"folder\",\"name\":\"Release / 2026\",\"children\":{\"f1\":{\"id\":\"f1\",\"type\":\"file\",\"name\":\"readme.txt\",\"size\":512,\"link\":\"https://store1.example.com/download/f1/readme.txt\"},\"sub1\":{\"id\":\"sub1\",\"type\":\"folder\",\"name\":\"Bonus\"}}}}",
+        ),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"status\":\"ok\",\"data\":{\"id\":\"sub1\",\"type\":\"folder\",\"name\":\"Bonus\",\"children\":[{\"id\":\"f2\",\"type\":\"file\",\"name\":\"clip.mkv\",\"size\":2048,\"link\":\"https://store2.example.com/download/f2/clip.mkv\"}]}}",
+        ),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://gofile.io/d/AbC123")?
+        assert listing.name == "Release / 2026"
+        assert listing.files.len() == 2
+
+        assert listing.files[0].id == "f1"
+        assert listing.files[0].name == "readme.txt"
+        assert listing.files[0].folder == "Release _ 2026"
+        assert listing.files[0].size == 512u64
+        assert !listing.files[0].source.contains("guest-tok-1")
+        assert !listing.files[0].source.contains("store1.example.com")
+        let src0 = std.json.decode<Source>(listing.files[0].source) ?? { assert false; return }
+        assert src0 == Source { folder_id: "AbC123", file_id: "f1" }
+
+        assert listing.files[1].id == "f2"
+        assert listing.files[1].name == "clip.mkv"
+        assert listing.files[1].folder == "Release _ 2026/Bonus"
+        assert listing.files[1].size == 2048u64
+        assert !listing.files[1].source.contains("guest-tok-1")
+        assert !listing.files[1].source.contains("store2.example.com")
+        let src1 = std.json.decode<Source>(listing.files[1].source) ?? { assert false; return }
+        assert src1 == Source { folder_id: "sub1", file_id: "f2" }
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 3
+    assert reqs[0].method == .Post
+    assert reqs[0].url == "https://api.gofile.io/accounts"
+    assert reqs[1].method == .Get
+    assert reqs[1].url == "https://api.gofile.io/contents/AbC123"
+    assert downloader.sites.header(reqs[1].headers, "authorization") == .Some("Bearer guest-tok-1")
+    assert downloader.sites.header(reqs[1].headers, "x-website-token") is .Some(_)
+    assert reqs[2].method == .Get
+    assert reqs[2].url == "https://api.gofile.io/contents/sub1"
+    assert downloader.sites.header(reqs[2].headers, "authorization") == .Some("Bearer guest-tok-1")
+    assert downloader.sites.header(reqs[2].headers, "x-website-token") is .Some(_)
+}
+
+test "maps gofile errors" {
+    let state = FakeHttpState.new([
+        // Case 1: error-notFound
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok1\"}}"),
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"error-notFound\",\"data\":{}}"),
+        // Case 2: error-notPremium (HTTP 401 with JSON envelope, as seen live)
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok2\"}}"),
+        scripted(401, [hdr("Content-Type", "application/json")], "{\"status\":\"error-notPremium\",\"data\":{}}"),
+        // Case 3: password-protected folder (HTTP 200 with canAccess: false, password: true)
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok3\"}}"),
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"id\":\"pw1\",\"type\":\"folder\",\"name\":\"Locked\",\"canAccess\":false,\"password\":true,\"passwordStatus\":\"passwordRequired\"}}"),
+        // Case 4: error-rateLimit -> .Wait
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok4\"}}"),
+        scripted(429, [hdr("Content-Type", "application/json"), hdr("Retry-After", "45")], "{\"status\":\"error-rateLimit\",\"data\":{}}"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        assert (try list("https://gofile.io/d/missing1")).err() is .Some(.Broken { .. })
+        assert (try list("https://gofile.io/d/prem1")).err() is .Some(.Broken { .. })
+        assert (try list("https://gofile.io/d/pw1")).err() is .Some(.Broken { .. })
+        assert (try list("https://gofile.io/d/rl1")).err() is .Some(.Wait { seconds: 45, .. })
+    }
+}
+
+test "fetches with fresh guest token and accountToken cookie" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"fresh-tok-99\"}}"),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"status\":\"ok\",\"data\":{\"id\":\"sub1\",\"type\":\"folder\",\"name\":\"Bonus\",\"children\":{\"f2\":{\"id\":\"f2\",\"type\":\"file\",\"name\":\"clip.mkv\",\"size\":10,\"link\":\"https://store1.example.com/download/f2/clip.mkv\"}}}}",
+        ),
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "efghij"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/part", "abcd")?
+        let got = fetch("{\"folder_id\":\"sub1\",\"file_id\":\"f2\"}", "/part", { _ => true })?
+        assert got == 10u64
+        assert std.sys.Fs.read_text("/part")? == "abcdefghij"
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 3
+    assert reqs[0].method == .Post
+    assert reqs[0].url == "https://api.gofile.io/accounts"
+    assert reqs[1].method == .Get
+    assert reqs[1].url == "https://api.gofile.io/contents/sub1"
+    assert downloader.sites.header(reqs[1].headers, "authorization") == .Some("Bearer fresh-tok-99")
+    assert downloader.sites.header(reqs[1].headers, "x-website-token") is .Some(_)
+    assert reqs[2].method == .Get
+    assert reqs[2].url == "https://store1.example.com/download/f2/clip.mkv"
+    assert downloader.sites.header(reqs[2].headers, "cookie") == .Some("accountToken=fresh-tok-99")
+    assert downloader.sites.header(reqs[2].headers, "range") == .Some("bytes=4-")
+}
+
+test "guards against folder cycles and enforces MAX_DEPTH" {
+    let responses: Vec<Scripted> = [
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok-deep\"}}"),
+    ]
+    // Build a chain of depth 0..=64 where folder 0 also references itself (cycle)
+    // and folder 64 contains a file plus a deeper folder d65 that must not be fetched.
+    for depth in 0u64..MAX_DEPTH {
+        let cur = if depth == 0 { "root0" } else { "d$depth" }
+        let next = "d${depth + 1}"
+        let cycle_entry = if depth == 0 { "\"self\":{\"id\":\"root0\",\"type\":\"folder\",\"name\":\"Loop\"}," } else { "" }
+        let body = "{\"status\":\"ok\",\"data\":{\"id\":\"$cur\",\"type\":\"folder\",\"name\":\"$cur\",\"children\":{$cycle_entry\"$next\":{\"id\":\"$next\",\"type\":\"folder\",\"name\":\"$next\"}}}}"
+        responses.push(scripted(200, [hdr("Content-Type", "application/json")], body))
+    }
+    responses.push(scripted(
+        200,
+        [hdr("Content-Type", "application/json")],
+        "{\"status\":\"ok\",\"data\":{\"id\":\"d64\",\"type\":\"folder\",\"name\":\"d64\",\"children\":{\"f64\":{\"id\":\"f64\",\"type\":\"file\",\"name\":\"leaf.bin\",\"size\":12,\"link\":\"https://store1.example.com/download/f64/leaf.bin\"},\"d65\":{\"id\":\"d65\",\"type\":\"folder\",\"name\":\"d65\"}}}}",
+    ))
+
+    let state = FakeHttpState.new(move responses)
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://gofile.io/d/root0")?
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "f64"
+        assert listing.files[0].name == "leaf.bin"
+    }
+
+    // 1 POST /accounts + 65 GET /contents (root0 + d1..d64); d65 and cycle self-loop never fetched.
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 1 + MAX_DEPTH + 1
+}
+
+test "fetch rejects malformed source and missing file" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok-miss\"}}"),
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"id\":\"AbC123\",\"type\":\"folder\",\"name\":\"Pack\",\"children\":{}}}"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        assert (try fetch("not-json", "/out", { _ => true })).err() is .Some(.Broken { .. })
+        assert (try fetch("{\"folder_id\":\"AbC123\",\"file_id\":\"gone1\"}", "/out", { _ => true })).err() is .Some(.Broken { .. })
+    }
+}
+
+test "Sites.Live wires gofile as a named host and rejects invalid gofile links" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok-list\"}}"),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"status\":\"ok\",\"data\":{\"id\":\"AbC123\",\"type\":\"folder\",\"name\":\"Pack\",\"children\":{\"f1\":{\"id\":\"f1\",\"type\":\"file\",\"name\":\"demo.bin\",\"size\":4,\"link\":\"https://store1.example.com/download/f1/demo.bin\"}}}}",
+        ),
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"status\":\"ok\",\"data\":{\"token\":\"tok-fetch\"}}"),
+        scripted(
+            200,
+            [hdr("Content-Type", "application/json")],
+            "{\"status\":\"ok\",\"data\":{\"id\":\"AbC123\",\"type\":\"folder\",\"name\":\"Pack\",\"children\":{\"f1\":{\"id\":\"f1\",\"type\":\"file\",\"name\":\"demo.bin\",\"size\":4,\"link\":\"https://store1.example.com/download/f1/demo.bin\"}}}}",
+        ),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://gofile.io/home") is .None
+            let cleaned = downloader.services.Sites.clean("http://www.gofile.io/d/AbC123?x=1") ?? { assert false; return }
+            assert cleaned == "https://gofile.io/d/AbC123"
+            assert downloader.services.Sites.site(cleaned) == "gofile"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "Pack"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "f1"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("gofile", listed.files[0].source, "/out.bin", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.bin")? == "data"
+        }
+    }
+}

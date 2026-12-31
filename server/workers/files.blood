@@ -19,7 +19,8 @@ pub fn serve(dir: str)
 pub fn work(dir: str) -> bool
     needs { sql.Db, downloader.services.Sites, downloader.services.Progress, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
     fails { sql.Error } {
-    let job = downloader.downloads.take()? ?? return false
+    let serial = downloader.services.Sites.serial_sites()
+    let job = downloader.downloads.take(serial)? ?? return false
     downloader.services.Progress.start(job.id)
     defer downloader.services.Progress.end(job.id)
     let part = downloader.downloads.part_path(dir, job.id)
@@ -27,9 +28,9 @@ pub fn work(dir: str) -> bool
     if !downloader.downloads.is_wanted(job.id)? { return true }
     let result = try download(job, part, dir)
     match result {
-        .Ok(path) => downloader.downloads.finish(job, path)?,
+        .Ok((path, size)) => downloader.downloads.finish(job, path, size)?,
         .Err(error) => {
-            downloader.downloads.give_back(job, error)?
+            downloader.downloads.give_back(job, error, serial.contains(job.site))?
             if error == .Stopped {
                 // The app stops, or the file was removed: then its part goes too.
                 if !downloader.downloads.is_on_list(job.id)? { let _ = try std.sys.Fs.remove(part) }
@@ -41,13 +42,14 @@ pub fn work(dir: str) -> bool
     true
 }
 
-/// Downloads a file, and returns where it is.
-fn download(job: downloader.downloads.Job, part: str, dir: str) -> str
+/// Downloads a file, and returns where it is and its exact size in bytes.
+fn download(job: downloader.downloads.Job, part: str, dir: str) -> (str, u64)
     needs { downloader.services.Sites, std.sys.Fs }
     fails { downloader.sites.Error } {
     std.sys.Fs.make_dir_all("$dir/.incomplete") catch { e => fail .Failed { message: disk(e) } }
-    downloader.services.Sites.fetch(job.site, job.source, part, job.id)?
-    downloader.downloads.put(part, dir, job.folder, job.name) catch { e => fail .Failed { message: disk(e) } }
+    let size = downloader.services.Sites.fetch(job.site, job.source, part, job.id)?
+    let path = downloader.downloads.put(part, dir, job.folder, job.name) catch { e => fail .Failed { message: disk(e) } }
+    (path, size)
 }
 
 fn disk(error: std.sys.IoError) -> str { "can't write the file: ${std.text.show(error.kind)}" }

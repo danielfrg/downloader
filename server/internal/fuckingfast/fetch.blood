@@ -1,0 +1,82 @@
+namespace downloader.fuckingfast
+
+/// Resolves a fresh `/dl/...` download URL from the FuckingFast page for `source` (file ID) and
+/// streams the file to `path` with resume support, returning the exact byte count written.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    if !is_id(source) || is_reserved_path(source) {
+        fail .Broken { message: "what is saved about this file can't be read" }
+    }
+    let html = fetch_page(source)?
+    let dl_url = extract_download_url(html) ?? fail .Failed { message: "couldn't find the download link on FuckingFast" }
+    let opts = downloader.sites.DownloadOptions {
+        headers: [downloader.sites.Header { name: "Referer", value: "$BASE/$source" }],
+        resume: true,
+        allow_html: false,
+    }
+    downloader.sites.download(dl_url, path, opts, on_progress)?
+}
+
+priv fn extract_download_url(html: str) -> Option<str> {
+    if find_window_open_dl(html) is .Some(url) { return .Some(url) }
+    for prefix in [
+        "\"https://fuckingfast.co/dl/",
+        "'https://fuckingfast.co/dl/",
+        "\"http://fuckingfast.co/dl/",
+        "'http://fuckingfast.co/dl/",
+        "href=\"/dl/",
+        "href='/dl/",
+    ] {
+        let quote = if prefix.contains("'") { "'" } else { "\"" }
+        if downloader.sites.between(html, prefix, quote) is .Some(token) {
+            let full = "$BASE/dl/$token"
+            if normalize_dl_url(full) is .Some(url) { return .Some(url) }
+        }
+    }
+    .None
+}
+
+priv fn find_window_open_dl(html: str) -> Option<str> {
+    let pos = 0u64
+    let len = html.len()
+    while pos < len {
+        let found = html.find_from("window.open(", pos) ?? break
+        let i = found + 12
+        while i < len {
+            let b = html.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= len { break }
+        let q = html.byte(i)
+        if q == '"' || q == '\'' {
+            let start = i + 1
+            let end = start
+            while end < len && html.byte(end) != q { end += 1 }
+            if end < len {
+                let raw = html[start..end].clone()
+                let candidate = downloader.sites.html_unescape(raw).trim().clone()
+                if normalize_dl_url(candidate) is .Some(url) { return .Some(url) }
+                pos = end + 1
+                continue
+            }
+        }
+        pos = i + 1
+    }
+    .None
+}
+
+priv fn normalize_dl_url(raw: str) -> Option<str> {
+    let resolved = downloader.sites.resolve_url(BASE, raw) ?? return .None
+    let parsed = downloader.sites.parse_url(resolved) ?? return .None
+    if parsed.scheme != "http" && parsed.scheme != "https" { return .None }
+    let host_ok = parsed.host == "fuckingfast.co" || parsed.host == "www.fuckingfast.co"
+        || parsed.host.ends_with(".fuckingfast.co")
+    if !host_ok { return .None }
+    if !parsed.path.starts_with("/dl/") || parsed.path.len() <= 4 { return .None }
+    .Some(resolved)
+}

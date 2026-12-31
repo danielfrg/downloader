@@ -53,7 +53,7 @@ pub layer Downloads.Live(dir: str): Downloads needs { sql.Db, Sites, Progress, s
     fn give(package: i64, links: [str], name: str) fails { downloader.downloads.Error } {
         let good: Vec<str> = []
         for link in links {
-            if Sites.clean(link) is .Some(clean) && !Sites.is_container(clean) { good.push(clean.clone()) }
+            if Sites.clean(link) is .Some(clean) && !Sites.is_container(clean) && Sites.is_named_host(clean) { good.push(clean.clone()) }
         }
         let skipped = links.len().to_i64() - good.len().to_i64()
         if downloader.downloads.give(package, good, skipped, name) catch { e => fail storage(e) } { return }

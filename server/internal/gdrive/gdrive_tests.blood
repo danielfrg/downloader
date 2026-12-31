@@ -1,0 +1,514 @@
+namespace downloader.gdrive
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn scripted_chunks(status: u16, move headers: Vec<downloader.sites.Header>, parts: [str]) -> Scripted {
+    let chunks: Vec<Vec<u8>> = [std.bytes.of_str(p) for p in parts]
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+layer FakeEnv(api_key: Option<str>): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "DOWNLOADER_GDRIVE_API_KEY" { return api_key.clone() }
+        .None
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "matches file and folder links and claims host" {
+    assert match_link("drive.google.com/file/d/ID_1-a/view?usp=sharing")
+        == .Matched { link: "https://drive.google.com/file/d/ID_1-a" }
+    assert match_link("https://drive.google.com/file/d/ID_1-a/edit#gid=0")
+        == .Matched { link: "https://drive.google.com/file/d/ID_1-a" }
+    assert match_link("drive.google.com/open?id=ID_1-a")
+        == .Matched { link: "https://drive.google.com/file/d/ID_1-a" }
+    assert match_link("docs.google.com/uc?export=download&id=ID_1-a")
+        == .Matched { link: "https://drive.google.com/file/d/ID_1-a" }
+    assert match_link("https://drive.usercontent.google.com/download?id=ID_1-a&export=download")
+        == .Matched { link: "https://drive.google.com/file/d/ID_1-a" }
+    assert match_link("https://drive.google.com/file/u/0/d/ID_1-a/view")
+        == .Matched { link: "https://drive.google.com/file/d/ID_1-a" }
+
+    assert match_link("drive.google.com/drive/u/0/folders/FLD_9")
+        == .Matched { link: "https://drive.google.com/drive/folders/FLD_9" }
+    assert match_link("drive.google.com/folderview?id=FLD_9")
+        == .Matched { link: "https://drive.google.com/drive/folders/FLD_9" }
+    assert match_link("https://drive.google.com/drive/folders/FLD_9?usp=sharing")
+        == .Matched { link: "https://drive.google.com/drive/folders/FLD_9" }
+    assert match_link("https://drive.google.com/embeddedfolderview?id=FLD_9#list")
+        == .Matched { link: "https://drive.google.com/drive/folders/FLD_9" }
+    assert clean("drive.google.com/drive/u/0/folders/FLD_9")
+        == .Some("https://drive.google.com/drive/folders/FLD_9")
+
+    for bad in [
+        "https://drive.google.com/drive/my-drive",
+        "https://drive.google.com",
+        "https://drive.google.com/",
+        "https://drive.google.com/file/d/",
+        "https://drive.google.com/open",
+        "https://drive.google.com/open?foo=bar",
+        "https://docs.google.com/uc?export=download",
+        "https://drive.google.com/drive/folders/",
+        "https://drive.google.com/file/d/bad!id",
+        "https://drive.google.com:8080/file/d/ID_1-a",
+        "https://docs.google.com/",
+    ] {
+        assert match_link(bad) == .Invalid
+        assert clean(bad) is .None
+    }
+
+    for other in [
+        "https://example.com/file/d/ID_1-a",
+        "https://drive.google.com.example/file/d/ID_1-a",
+        "https://mega.nz/file/abc#KEY",
+        "",
+    ] {
+        assert match_link(other) == .Other
+        assert clean(other) is .None
+    }
+}
+
+test "lists and fetches public file without api key (direct and virus-scan confirm form)" {
+    let confirm_html = r#"<!DOCTYPE html><html><head><title>Google Drive - Virus scan warning</title></head><body><p class="uc-warning-subcaption"><span class="uc-name-size"><a href="/open?id=ID_LARGE">big-release.iso</a> (2.5G)</span> is too large for Google to scan for viruses.</p><form id="download-form" action="https://drive.usercontent.google.com/download" method="get"><input type="submit" id="uc-download-link" value="Download anyway"><input type="hidden" name="id" value="ID_LARGE"><input type="hidden" name="export" value="download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="u-123-abc"></form></body></html>"#
+    let quota_html = r#"<!DOCTYPE html><html><head><title>Google Drive - Quota exceeded</title></head><body><p class="uc-error-subcaption">Too many users have viewed or downloaded this file recently. Please try accessing the file again later.</p></body></html>"#
+
+    let state = FakeHttpState.new([
+        // 1) list(ID_SMALL): direct Content-Disposition response
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"small-notes.txt\""),
+            hdr("Content-Length", "10"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "0123456789"),
+        // 2) list(ID_LARGE): virus-scan HTML confirm form -> stream-head confirm URL
+        scripted(200, [
+            hdr("Content-Type", "text/html; charset=utf-8"),
+            hdr("Set-Cookie", "NID=tok1; Path=/; HttpOnly"),
+        ], confirm_html),
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"big-release.iso\""),
+            hdr("Content-Length", "2684354560"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], ""),
+        // 3) list(ID_404): 404 -> Broken
+        scripted(404, [hdr("Content-Type", "text/html; charset=utf-8")], "Not Found"),
+        // 4) list(ID_PRIV): 302 -> accounts.google.com login redirect -> Broken
+        scripted(302, [hdr("Location", "https://accounts.google.com/ServiceLogin?continue=https://drive.google.com/file/d/ID_PRIV")], ""),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], "<html><title>Sign in</title></html>"),
+        // 5) list(ID_QUOTA): quota exceeded HTML -> Wait { seconds: 3600 }
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], quota_html),
+        // 6) fetch(ID_SMALL) with resume: resolve direct -> download with Range: bytes=4-
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"small-notes.txt\""),
+            hdr("Content-Length", "10"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], ""),
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "456789"),
+        // 7) fetch(ID_LARGE): resolve virus-scan confirm form -> stream confirm URL
+        scripted(200, [
+            hdr("Content-Type", "text/html; charset=utf-8"),
+            hdr("Set-Cookie", "NID=tok2; Path=/; HttpOnly"),
+        ], confirm_html),
+        scripted_chunks(200, [
+            hdr("Content-Disposition", "attachment; filename=\"big-release.iso\""),
+            hdr("Content-Length", "12"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], ["hello-", "gdrive"]),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state), Config.Static(.None) } {
+        let small = list("https://drive.google.com/file/d/ID_SMALL")?
+        assert small.name == "small-notes.txt"
+        assert small.files.len() == 1
+        assert small.files[0].id == "ID_SMALL"
+        assert small.files[0].name == "small-notes.txt"
+        assert small.files[0].folder == ""
+        assert small.files[0].size == 10u64
+        assert small.files[0].source == "ID_SMALL"
+
+        let large = list("https://drive.google.com/file/d/ID_LARGE")?
+        assert large.name == "big-release.iso"
+        assert large.files.len() == 1
+        assert large.files[0].id == "ID_LARGE"
+        assert large.files[0].size == 2_684_354_560u64
+        assert large.files[0].source == "ID_LARGE"
+
+        assert (try list("https://drive.google.com/file/d/ID_404")).err() is .Some(.Broken { .. })
+        assert (try list("https://drive.google.com/file/d/ID_PRIV")).err() is .Some(.Broken { .. })
+        assert (try list("https://drive.google.com/file/d/ID_QUOTA")).err() is .Some(.Wait { seconds: 3600, .. })
+
+        std.sys.write_text("/small.txt", "0123")?
+        let n_small = fetch("ID_SMALL", "/small.txt", { _ => true })?
+        assert n_small == 10u64
+        assert std.sys.Fs.read_text("/small.txt")? == "0123456789"
+
+        let seen: Vec<u64> = []
+        let n_large = fetch("ID_LARGE", "/large.iso", { done => seen.push(done); true })?
+        assert n_large == 12u64
+        assert std.sys.Fs.read_text("/large.iso")? == "hello-gdrive"
+        assert seen == [6u64, 12u64]
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 11
+    assert reqs[0].url == "https://drive.usercontent.google.com/download?id=ID_SMALL&export=download"
+    assert reqs[2].url.contains("id=ID_LARGE")
+    assert reqs[2].url.contains("export=download")
+    assert reqs[2].url.contains("confirm=t")
+    assert reqs[2].url.contains("uuid=u-123-abc")
+    assert downloader.sites.header(reqs[8].headers, "range") == .Some("bytes=4-")
+    assert reqs[10].url.contains("uuid=u-123-abc")
+    assert reqs[10].url.contains("confirm=t")
+    assert downloader.sites.header(reqs[10].headers, "cookie") == .Some("NID=tok2")
+}
+
+test "lists and fetches file and recursive folder when DOWNLOADER_GDRIVE_API_KEY is configured" {
+    let file_meta = r#"{"id":"ID_API_1","name":"archive.tar.gz","size":"2048","mimeType":"application/gzip","trashed":false}"#
+    let root_meta = r#"{"id":"FLD_ROOT","name":"Root Pack","mimeType":"application/vnd.google-apps.folder","trashed":false}"#
+    let page1 = r#"{"nextPageToken":"tok2","files":[{"id":"F1","name":"one.bin","size":"100","mimeType":"application/octet-stream"},{"id":"FLD_SUB","name":"Sub","mimeType":"application/vnd.google-apps.folder"}]}"#
+    let page2 = r#"{"files":[{"id":"F2","name":"two.bin","size":"250","mimeType":"application/octet-stream"},{"id":"DOC1","name":"Readme","mimeType":"application/vnd.google-apps.document"}]}"#
+    let sub_page = r#"{"files":[{"id":"F3","name":"nested.zip","size":"999","mimeType":"application/zip"}]}"#
+    let quota_json = r#"{"error":{"code":403,"message":"The download quota for this file has been exceeded.","errors":[{"domain":"global","reason":"downloadQuotaExceeded","message":"The download quota for this file has been exceeded."}]}}"#
+    let not_found_json = r#"{"error":{"code":404,"message":"File not found: ID_MISS.","errors":[{"domain":"global","reason":"notFound","message":"File not found"}]}}"#
+
+    let state = FakeHttpState.new([
+        // 1) list single file
+        scripted(200, [hdr("Content-Type", "application/json")], file_meta),
+        // 2) list recursive folder: root meta -> page1 -> sub_page (or page2 then sub_page) -> page2
+        scripted(200, [hdr("Content-Type", "application/json")], root_meta),
+        scripted(200, [hdr("Content-Type", "application/json")], page1),
+        scripted(200, [hdr("Content-Type", "application/json")], page2),
+        scripted(200, [hdr("Content-Type", "application/json")], sub_page),
+        // 3) API error: downloadQuotaExceeded -> Wait 3600
+        scripted(403, [hdr("Content-Type", "application/json")], quota_json),
+        // 4) API error: 404 -> Broken
+        scripted(404, [hdr("Content-Type", "application/json")], not_found_json),
+        // 5) fetch single file via alt=media with Range resume
+        scripted(206, [
+            hdr("Content-Range", "bytes 3-7/8"),
+            hdr("Content-Length", "5"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "defgh"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state), Config.Static(.Some("test-api-key")) } {
+        let single = list("https://drive.google.com/file/d/ID_API_1")?
+        assert single.name == "archive.tar.gz"
+        assert single.files.len() == 1
+        assert single.files[0].id == "ID_API_1"
+        assert single.files[0].size == 2048u64
+        assert single.files[0].folder == ""
+        assert single.files[0].source == "ID_API_1"
+
+        let folder = list("https://drive.google.com/drive/folders/FLD_ROOT")?
+        assert folder.name == "Root Pack"
+        assert folder.files.len() == 3
+        assert folder.files[0].id == "F1"
+        assert folder.files[0].name == "one.bin"
+        assert folder.files[0].folder == "Root Pack"
+        assert folder.files[0].size == 100u64
+        assert folder.files[1].id == "F2"
+        assert folder.files[1].name == "two.bin"
+        assert folder.files[1].folder == "Root Pack"
+        assert folder.files[1].size == 250u64
+        assert folder.files[2].id == "F3"
+        assert folder.files[2].name == "nested.zip"
+        assert folder.files[2].folder == "Root Pack/Sub"
+        assert folder.files[2].size == 999u64
+
+        assert (try list("https://drive.google.com/file/d/ID_Q")).err() is .Some(.Wait { seconds: 3600, .. })
+        assert (try list("https://drive.google.com/file/d/ID_MISS")).err() is .Some(.Broken { .. })
+
+        std.sys.write_text("/api.bin", "abc")?
+        let n = fetch("ID_API_1", "/api.bin", { _ => true })?
+        assert n == 8u64
+        assert std.sys.Fs.read_text("/api.bin")? == "abcdefgh"
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 8
+    assert reqs[0].url.starts_with("https://www.googleapis.com/drive/v3/files/ID_API_1?")
+    assert reqs[0].url.contains("supportsAllDrives=true")
+    assert reqs[0].url.contains("key=test-api-key")
+    assert reqs[2].url.starts_with("https://www.googleapis.com/drive/v3/files?q=")
+    assert reqs[2].url.contains("FLD_ROOT")
+    assert reqs[3].url.contains("pageToken=tok2")
+    assert reqs[4].url.contains("FLD_SUB")
+    assert reqs[7].url == "https://www.googleapis.com/drive/v3/files/ID_API_1?alt=media&acknowledgeAbuse=true&supportsAllDrives=true&key=test-api-key"
+    assert downloader.sites.header(reqs[7].headers, "range") == .Some("bytes=3-")
+}
+
+test "folder without api key parses public folder HTML or fails clearly mentioning DOWNLOADER_GDRIVE_API_KEY" {
+    let public_html = r#"<!DOCTYPE html><html><head><title>Public Release - Google Drive</title></head><body><div class="flip-entry" id="entry-F_PUB_1"><div class="flip-entry-info"><a href="https://drive.google.com/file/d/F_PUB_1/view?usp=drive_web"><div class="flip-entry-title">part1.zip</div></a></div></div><div class="flip-entry" id="entry-F_PUB_2"><div class="flip-entry-info"><a href="https://drive.google.com/file/d/F_PUB_2/view?usp=drive_web"><div class="flip-entry-title">café &amp; notes.zip</div></a></div></div></body></html>"#
+    let data_id_html = r#"<!DOCTYPE html><html><head><meta property="og:title" content="Mirror Pack"><title>Mirror Pack - Google Drive</title></head><body><div data-id="F_SSR_1" data-tooltip="image.iso"></div></body></html>"#
+    let unparseable_html = r#"<!DOCTYPE html><html><head><title>Google Drive</title></head><body><div id="app">Loading...</div></body></html>"#
+
+    let state = FakeHttpState.new([
+        // 1) Parseable public folder HTML (flip-entry)
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], public_html),
+        // 2) Parseable public folder HTML (data-id)
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], data_id_html),
+        // 3) Login wall redirect -> Broken mentioning DOWNLOADER_GDRIVE_API_KEY
+        scripted(302, [hdr("Location", "https://accounts.google.com/ServiceLogin?continue=https://drive.google.com/drive/folders/FLD_PRIV")], ""),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], "<html><title>Sign in</title></html>"),
+        // 4) Unparseable SPA HTML -> Broken mentioning DOWNLOADER_GDRIVE_API_KEY
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], unparseable_html),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state), Config.Static(.None) } {
+        let listed = list("https://drive.google.com/drive/folders/FLD_PUB")?
+        assert listed.name == "Public Release"
+        assert listed.files.len() == 2
+        assert listed.files[0].id == "F_PUB_1"
+        assert listed.files[0].name == "part1.zip"
+        assert listed.files[0].folder == "Public Release"
+        assert listed.files[0].source == "F_PUB_1"
+        assert listed.files[1].id == "F_PUB_2"
+        assert listed.files[1].name == "café & notes.zip"
+        assert listed.files[1].folder == "Public Release"
+
+        let listed2 = list("https://drive.google.com/drive/folders/FLD_SSR")?
+        assert listed2.name == "Mirror Pack"
+        assert listed2.files.len() == 1
+        assert listed2.files[0].id == "F_SSR_1"
+        assert listed2.files[0].name == "image.iso"
+        assert listed2.files[0].folder == "Mirror Pack"
+
+        let login_err = (try list("https://drive.google.com/drive/folders/FLD_PRIV")).err()
+        assert login_err is .Some(.Broken { message }) && message.contains("DOWNLOADER_GDRIVE_API_KEY")
+
+        let empty_err = (try list("https://drive.google.com/drive/folders/FLD_SPA")).err()
+        assert empty_err is .Some(.Broken { message }) && message.contains("DOWNLOADER_GDRIVE_API_KEY")
+    }
+}
+
+test "settings loads DOWNLOADER_GDRIVE_API_KEY and treats empty as None" {
+    provide { FakeEnv(.None) } {
+        let s = downloader.settings.load()?
+        assert s.gdrive_api_key is .None
+    }
+    provide { FakeEnv(.Some("")) } {
+        let s = downloader.settings.load()?
+        assert s.gdrive_api_key is .None
+    }
+    provide { FakeEnv(.Some("   ")) } {
+        let s = downloader.settings.load()?
+        assert s.gdrive_api_key is .None
+    }
+    provide { FakeEnv(.Some(" test-api-key ")) } {
+        let s = downloader.settings.load()?
+        assert s.gdrive_api_key == .Some("test-api-key")
+    }
+}
+
+test "Sites.Live wires gdrive as a named host and rejects invalid gdrive links" {
+    let state = FakeHttpState.new([
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"demo.bin\""),
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], ""),
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"demo.bin\""),
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], ""),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), Config.Static(.None),
+            downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://drive.google.com/drive/my-drive") is .None
+            let cleaned = downloader.services.Sites.clean("drive.google.com/file/d/ID_1-a/view?usp=sharing") ?? { assert false; return }
+            assert cleaned == "https://drive.google.com/file/d/ID_1-a"
+            assert downloader.services.Sites.site(cleaned) == "gdrive"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "demo.bin"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "ID_1-a"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("gdrive", listed.files[0].source, "/out.bin", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.bin")? == "data"
+        }
+    }
+}
+
+test "extract_data_id_name handles multi-byte UTF-8 character straddling offset 512" {
+    // Build a folder page where `>` (tag_end) + `<div class="Q5txwe">utf8-file.bin</div>` (39 bytes)
+    // + 471 ASCII 'x' bytes = 511 bytes, followed by 3-byte UTF-8 "€" (straddling tag_end + 512).
+    let pad = std.text.Builder.with_capacity(471)
+    for _ in 0..471 { pad.push_str("x") }
+    let padding = pad.finish()
+    let html = "<!DOCTYPE html><html><head><title>UTF8 Folder - Google Drive</title></head><body><div data-id=\"F_UTF8_1\"><div class=\"Q5txwe\">utf8-file.bin</div>${padding}€tail</div></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], html),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state), Config.Static(.None) } {
+        let listed = list("https://drive.google.com/drive/folders/FLD_UTF8")?
+        assert listed.name == "UTF8 Folder"
+        assert listed.files.len() == 1
+        assert listed.files[0].id == "F_UTF8_1"
+        assert listed.files[0].name == "utf8-file.bin"
+    }
+}
+
+test "public folder and confirm form pages with navbar ServiceLogin link still parse cleanly" {
+    let folder_html = r#"<!DOCTYPE html><html><head><title>Open Share - Google Drive</title></head><body><header><a href="https://accounts.google.com/ServiceLogin?continue=https://drive.google.com/drive/folders/FLD_NAV">Sign in</a></header><div class="flip-entry" id="entry-F_NAV_1"><div class="flip-entry-info"><a href="https://drive.google.com/file/d/F_NAV_1/view"><div class="flip-entry-title">public.zip</div></a></div></div></body></html>"#
+    let confirm_html = r#"<!DOCTYPE html><html><head><title>Google Drive - Virus scan warning</title></head><body><header><a href="https://accounts.google.com/ServiceLogin?continue=https://drive.google.com/file/d/ID_NAV">Sign in</a></header><p class="uc-warning-subcaption"><span class="uc-name-size"><a href="/open?id=ID_NAV">nav-big.iso</a> (1G)</span></p><form id="download-form" action="https://drive.usercontent.google.com/download" method="get"><input type="hidden" name="id" value="ID_NAV"><input type="hidden" name="export" value="download"><input type="hidden" name="confirm" value="t"><input type="hidden" name="uuid" value="u-nav-99"></form></body></html>"#
+
+    let state = FakeHttpState.new([
+        // 1) Public folder with navbar Sign-in link
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], folder_html),
+        // 2) Public file confirm form with navbar Sign-in link -> confirm probe
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], confirm_html),
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"nav-big.iso\""),
+            hdr("Content-Length", "1024"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], ""),
+        // 3) Fetch public file confirm form with navbar Sign-in link -> download
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], confirm_html),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state), Config.Static(.None) } {
+        let folder = list("https://drive.google.com/drive/folders/FLD_NAV")?
+        assert folder.name == "Open Share"
+        assert folder.files.len() == 1
+        assert folder.files[0].id == "F_NAV_1"
+        assert folder.files[0].name == "public.zip"
+
+        let listed = list("https://drive.google.com/file/d/ID_NAV")?
+        assert listed.name == "nav-big.iso"
+        assert listed.files.len() == 1
+        assert listed.files[0].size == 1024u64
+
+        let bytes = fetch("ID_NAV", "/nav.iso", { _ => true })?
+        assert bytes == 4u64
+        assert std.sys.Fs.read_text("/nav.iso")? == "data"
+    }
+}
+
+test "Drive v3 alt=media fetch parses 403 downloadQuotaExceeded and cannotDownloadFile" {
+    let quota_json = r#"{"error":{"code":403,"message":"The download quota for this file has been exceeded.","errors":[{"domain":"global","reason":"downloadQuotaExceeded","message":"The download quota for this file has been exceeded."}]}}"#
+    let forbidden_json = r#"{"error":{"code":403,"message":"The user does not have sufficient permissions for this file.","errors":[{"domain":"global","reason":"cannotDownloadFile","message":"The user does not have sufficient permissions for this file."}]}}"#
+
+    let state = FakeHttpState.new([
+        // 1) download fails with 403 -> inspect_api_media_error reads 403 JSON (downloadQuotaExceeded)
+        scripted(403, [hdr("Content-Type", "application/json")], quota_json),
+        scripted(403, [hdr("Content-Type", "application/json")], quota_json),
+        // 2) download fails with 403 -> inspect_api_media_error reads 403 JSON (cannotDownloadFile)
+        scripted(403, [hdr("Content-Type", "application/json")], forbidden_json),
+        scripted(403, [hdr("Content-Type", "application/json")], forbidden_json),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state), Config.Static(.Some("test-api-key")) } {
+        std.sys.write_text("/partial.bin", "abc")?
+        let quota_err = (try fetch("ID_QUOTA_API", "/partial.bin", { _ => true })).err()
+        assert quota_err is .Some(.Wait { seconds: 3600, .. })
+        // Existing partial file must remain intact for future resume.
+        assert std.sys.Fs.read_text("/partial.bin")? == "abc"
+
+        let forbidden_err = (try fetch("ID_FORBID_API", "/denied.bin", { _ => true })).err()
+        assert forbidden_err is .Some(.Broken { .. })
+    }
+}

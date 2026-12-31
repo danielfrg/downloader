@@ -1,0 +1,24 @@
+namespace downloader.pixeldrain
+
+/// How long to wait when Pixeldrain answers `403` (bandwidth/hotlink/rate limit).
+const WAIT_SECONDS: u64 = 900
+
+/// Streams a Pixeldrain file by `source` (file ID) to `path` with resume support, returning the
+/// exact byte count written. Maps `403` bandwidth/hotlink limits to `.Wait`.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    if !is_id(source) { fail .Broken { message: "what is saved about this file can't be read" } }
+    let url = "$API/file/$source"
+    let opts = downloader.sites.DownloadOptions { headers: [], resume: true, allow_html: false }
+    try {
+        downloader.sites.download(url, path, opts, on_progress)?
+    } catch {
+        err => {
+            if err == downloader.sites.status_error(403, []) {
+                fail .Wait { message: "Pixeldrain download limit reached", seconds: WAIT_SECONDS }
+            }
+            fail err.clone()
+        }
+    }
+}

@@ -1,0 +1,188 @@
+namespace downloader.archive
+
+/// Lists an Archive.org item via `GET /metadata/{item}` or probes a single `/download/{item}/{path}` file.
+pub fn list(link: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let parsed = Link.parse(link) ?? fail .Broken { message: "this isn't a link to an item or file on Archive.org" }
+    if parsed.file_path.is_empty() {
+        list_item(parsed.item)?
+    } else {
+        list_file(parsed.item, parsed.file_path)?
+    }
+}
+
+priv fn list_item(item: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let req = downloader.sites.Request { method: .Get, url: "$BASE/metadata/$item" }
+    let (_, resp) = downloader.sites.request_follow(req)?
+    if resp.status != 200 {
+        fail downloader.sites.status_error(resp.status, resp.headers)
+    }
+
+    let doc = std.json.Value.parse_bytes(resp.body) ?? fail .Failed { message: "Archive.org sent something that isn't JSON" }
+    if (try doc.get("is_dark")) is .Ok(dv) && dv.as_bool() is .Some(true) {
+        fail .Broken { message: "this Archive.org item is unavailable" }
+    }
+
+    let found_files = doc.get("files") ?? fail .Broken { message: "this item isn't on Archive.org anymore" }
+    let .List { items } = found_files else { fail .Broken { message: "this item isn't on Archive.org anymore" } }
+
+    let raw_title = metadata_title(doc)
+    let title = if raw_title.is_empty() { item.clone() } else { raw_title }
+    let root_folder = sanitize_folder(title)
+
+    let files: Vec<downloader.sites.RemoteFile> = []
+    for i in 0..items.len() {
+        let entry = items[i]
+        let raw_name = json_str(entry, "name")
+        let rel_path = normalize_entry_path(raw_name) ?? continue
+        if is_sidecar(rel_path, entry) { continue }
+
+        let parts = rel_path.split("/")
+        let fname = parts[parts.len() - 1].clone()
+        let folder = root_folder.clone()
+        for j in 0..(parts.len() - 1) {
+            let sub = sanitize_folder(parts[j])
+            folder = "$folder/$sub"
+        }
+
+        let size = parse_size(entry)
+        let id = "$item/$rel_path"
+        files.push(downloader.sites.RemoteFile {
+            id: id.clone(),
+            name: fname,
+            folder,
+            size,
+            source: id,
+        })
+    }
+
+    if files.is_empty() {
+        fail .Broken { message: "no downloadable files found in this Archive.org item" }
+    }
+
+    downloader.sites.Listing { name: title, files }
+}
+
+priv fn list_file(item: str, file_path: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let url = download_url(item, file_path)
+    let (final_url, status, headers) = downloader.sites.probe(url, [])?
+    if status != 200 && status != 206 {
+        fail downloader.sites.status_error(status, headers)
+    }
+
+    if downloader.sites.header(headers, "content-type") is .Some(ct)
+        && downloader.sites.is_html_content_type(ct)
+        && !downloader.sites.is_attachment_disposition(headers) {
+        fail .Broken { message: "this link is a web page, not a file" }
+    }
+
+    let name = filename_of(headers, file_path, final_url)
+    let size = size_of(status, headers)
+    let id = "$item/$file_path"
+    let file = downloader.sites.RemoteFile {
+        id: id.clone(),
+        name: name.clone(),
+        folder: "",
+        size,
+        source: id,
+    }
+    downloader.sites.Listing { name, files: [file] }
+}
+
+priv fn metadata_title(doc: std.json.Value) -> str {
+    let meta = doc.get("metadata") ?? return ""
+    let title_val = meta.get("title") ?? return ""
+    if title_val.as_str() is .Some(s) { return s.trim().clone() }
+    if title_val is .List { items } && items.len() > 0 {
+        if items[0].as_str() is .Some(s) { return s.trim().clone() }
+    }
+    ""
+}
+
+priv fn normalize_entry_path(raw: str) -> Option<str> {
+    let s = raw.clone()
+    while s.starts_with("/") {
+        s = s[1..s.len()].clone()
+    }
+    if s.is_empty() { return .None }
+    let parts = s.split("/")
+    let clean: Vec<str> = []
+    for p in parts {
+        if !is_valid_segment(p) { return .None }
+        clean.push(p.clone())
+    }
+    .Some(std.text.join(clean, "/"))
+}
+
+priv fn is_sidecar(rel_path: str, entry: std.json.Value) -> bool {
+    let fmt = std.text.ascii_lower_str(json_str(entry, "format").trim())
+    if fmt == "metadata" { return true }
+    if rel_path.contains("/") { return false }
+    let lower = std.text.ascii_lower_str(rel_path)
+    if lower == "__ia_thumb.jpg" { return true }
+    lower.ends_with("_meta.xml")
+        || lower.ends_with("_files.xml")
+        || lower.ends_with("_meta.sqlite")
+        || lower.ends_with("_reviews.xml")
+        || lower.ends_with("_archive.torrent")
+}
+
+priv fn parse_size(entry: std.json.Value) -> u64 {
+    if (try entry.get("size")) is .Ok(v) {
+        if v.as_u64() is .Some(n) { return n }
+        if v.as_str() is .Some(s) { return std.num.parse_u64(s.trim()) ?? 0u64 }
+    }
+    0u64
+}
+
+priv fn filename_of(headers: [downloader.sites.Header], file_path: str, final_url: str) -> str {
+    if downloader.sites.header(headers, "content-disposition") is .Some(cd) {
+        if downloader.sites.content_disposition_filename(cd) is .Some(name) && !name.is_empty() {
+            return name
+        }
+    }
+    let parts = file_path.split("/")
+    if !parts.is_empty() {
+        let last = parts[parts.len() - 1]
+        if !last.is_empty() { return last.clone() }
+    }
+    let from_url = downloader.sites.url_filename(final_url)
+    if !from_url.is_empty() { return from_url }
+    "download"
+}
+
+priv fn size_of(status: u16, headers: [downloader.sites.Header]) -> u64 {
+    if status == 206 {
+        if downloader.sites.header(headers, "content-range") is .Some(cr) {
+            return downloader.sites.parse_content_range_total(cr) ?? 0u64
+        }
+        return 0u64
+    }
+    if downloader.sites.header(headers, "content-length") is .Some(cl) {
+        return std.num.parse_u64(cl.trim()) ?? 0u64
+    }
+    0u64
+}
+
+priv fn json_str(doc: std.json.Value, key: str) -> str {
+    if (try doc.get(key)) is .Ok(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn sanitize_folder(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len())
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c < ' ' || c == '\u{7f}' {
+            out.push_str("_")
+        } else {
+            out.push_char(c)
+        }
+    }
+    let clean = out.finish().trim().clone()
+    if clean.is_empty() || clean == "." || clean == ".." { return "_" }
+    clean
+}

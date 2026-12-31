@@ -1,0 +1,14 @@
+/// Plain HTTP and HTTPS direct file links.
+namespace downloader.direct
+
+/// Normalizes an HTTP or HTTPS URL by trimming whitespace, lowercasing scheme and host,
+/// stripping any `#fragment`, and keeping path and query verbatim. Returns `.None` for
+/// non-HTTP(S) schemes, missing hosts, or malformed URLs.
+pub fn clean(text: str) -> Option<str> {
+    let parsed = downloader.sites.parse_url(text) ?? return .None
+    if parsed.scheme != "http" && parsed.scheme != "https" { return .None }
+    let host = if parsed.host.contains(":") { "[${parsed.host}]" } else { parsed.host.clone() }
+    let origin = if parsed.port is .Some(p) { "${parsed.scheme}://$host:$p" } else { "${parsed.scheme}://$host" }
+    let url = if parsed.query.is_empty() { "$origin${parsed.path}" } else { "$origin${parsed.path}?${parsed.query}" }
+    .Some(url)
+}

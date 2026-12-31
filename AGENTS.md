@@ -1,7 +1,8 @@
 # Agent instructions
 
 downloader is a self-hosted download manager written in Blood, in the spirit of JDownloader and pyLoad.
-It downloads from Mega: see [PLAN.md](PLAN.md) for what comes next.
+It downloads from Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire, 1fichier,
+Google Drive, Filecrypt containers, and direct HTTP/HTTPS links: see [PLAN.md](PLAN.md) for what comes next.
 
 The sources of both are good references for how a site works: `~/code/pyload` and `~/code/jdownloader`.
 Learn from them, but don't copy their code: they have their own licenses.
@@ -31,9 +32,12 @@ There is no login. `routes/own_pages.blood` refuses changes from pages of other 
 The server answers requests in one thread, so a handler must never wait for the network: it writes to the
 database, and a worker does the rest.
 
-A new site is a folder in `internal/`, like `internal/mega/`, that lists a link and downloads a file, and an
-entry in `services/sites.blood`. The id it gives a file must stay the same, because that is how a file that
-was downloaded already is recognized.
+A new site is a folder in `internal/`, like `internal/mega/` or `internal/pixeldrain/`, that lists a link and
+downloads a file, and an entry in `services/sites.blood`. Shared site types (`Listing`, `RemoteFile`, `Error`,
+`LinkMatch`) and the shared HTTP layer (mockable `Http` service, SSRF guard, redirect follower, probing,
+resumable downloader, and HTML/URL parsing helpers) live in `internal/sites/`. Plain `http(s)://` fallback
+links live in `internal/http/`. The id a site gives a file must stay the same, because that is how a file
+that was downloaded already is recognized.
 
 ## Web client structure
 

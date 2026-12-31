@@ -17,8 +17,9 @@ fn locate(source: str) -> Place needs { Api } fails { downloader.sites.Error } {
 }
 
 /// Downloads a file to `path`, and goes on where an earlier try stopped. What is written is decrypted
-/// already. `on_progress` gets how many bytes are there, and returns whether to go on.
-pub fn fetch(source: str, path: str, on_progress: |u64| -> bool)
+/// already. `on_progress` gets how many bytes are there, and returns whether to go on. Returns the exact
+/// file size in bytes.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
     needs { Api, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
     fails { downloader.sites.Error } {
     let place = locate(source)?
@@ -75,4 +76,5 @@ pub fn fetch(source: str, path: str, on_progress: |u64| -> bool)
         std.sys.IoError { kind, .. } => fail .Failed { message: "can't write the file: ${std.text.show(kind)}" },
         _ => ?,
     }
+    place.size
 }

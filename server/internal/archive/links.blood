@@ -1,0 +1,129 @@
+/// Archive.org (https://archive.org).
+namespace downloader.archive
+
+const BASE: str = "https://archive.org"
+const MAX_ITEM_ID: u64 = 128
+
+/// A link to an Archive.org item (`/details/{item}` or `/download/{item}`)
+/// or a single file inside an item (`/download/{item}/{path}`).
+@derive(Eq, Show)
+struct Link {
+    item: str,
+    file_path: str,
+}
+
+/// Strips an Archive.org host prefix (with optional scheme and `www.`), returning the path after `/`,
+/// an empty string when the host is present without a valid `/path`, or `.None` for other hosts.
+fn strip_archive_host(text: str) -> Option<str> {
+    let rest = text.trim()
+    let lower = std.text.ascii_lower_str(rest)
+    let off = 0u64
+    if lower.starts_with("https://") { off = 8 }
+    else if lower.starts_with("http://") { off = 7 }
+    if lower[off..lower.len()].starts_with("www.") { off += 4 }
+    let after_prefix: view str = lower[off..lower.len()]
+    let host = "archive.org"
+    if after_prefix.starts_with(host) {
+        let after_host = off + host.len()
+        if after_host == rest.len() { return .Some("") }
+        let next = rest.byte(after_host)
+        if next == '/' { return .Some(rest[after_host + 1..rest.len()].clone()) }
+        if next == '?' || next == '#' || next == ':' { return .Some("") }
+    }
+    .None
+}
+
+fn parse_path(path: str) -> Option<Link> {
+    if path.is_empty() { return .None }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return .None }
+    }
+    let clean_path = path.split("#")[0].split("?")[0].clone()
+    while clean_path.ends_with("/") {
+        clean_path = clean_path[0..clean_path.len() - 1].clone()
+    }
+    if clean_path.is_empty() { return .None }
+
+    let parts = clean_path.split("/")
+    if parts.len() == 2 && (parts[0] == "details" || parts[0] == "download") {
+        if is_item_id(parts[1]) {
+            return .Some(Link { item: parts[1].clone(), file_path: "" })
+        }
+        return .None
+    }
+
+    if parts.len() >= 3 && parts[0] == "download" && is_item_id(parts[1]) {
+        let decoded: Vec<str> = []
+        for i in 2..parts.len() {
+            let seg = downloader.sites.percent_decode(parts[i])
+            if !is_valid_segment(seg) { return .None }
+            decoded.push(seg)
+        }
+        return .Some(Link { item: parts[1].clone(), file_path: std.text.join(decoded, "/") })
+    }
+
+    .None
+}
+
+fn Link.parse(text: str) -> Option<Link> {
+    let path = strip_archive_host(text) ?? return .None
+    parse_path(path)
+}
+
+fn is_item_id(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_ITEM_ID { return false }
+    if text == "." || text == ".." || text.starts_with(".") { return false }
+    for c in text.chars() {
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.'
+        if !good { return false }
+    }
+    true
+}
+
+fn is_valid_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." { return false }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' { return false }
+    }
+    true
+}
+
+fn is_valid_rel_path(rel_path: str) -> bool {
+    if rel_path.is_empty() { return false }
+    for seg in rel_path.split("/") {
+        if !is_valid_segment(seg) { return false }
+    }
+    true
+}
+
+/// Percent-encodes each `/`-separated segment of `rel_path`, preserving `/` separators.
+fn encode_rel_path(rel_path: str) -> str {
+    let encoded: Vec<str> = []
+    for seg in rel_path.split("/") {
+        encoded.push(downloader.sites.percent_encode(seg))
+    }
+    std.text.join(encoded, "/")
+}
+
+fn download_url(item: str, rel_path: str) -> str {
+    "$BASE/download/$item/${encode_rel_path(rel_path)}"
+}
+
+/// Classifies `text` as a valid Archive.org details/download link (`.Matched`), a malformed link on
+/// `archive.org` (`.Invalid`), or a link belonging to another site (`.Other`).
+pub fn match_link(text: str) -> downloader.sites.LinkMatch {
+    let path = strip_archive_host(text) ?? return .Other
+    let link = parse_path(path) ?? return .Invalid
+    if link.file_path.is_empty() {
+        return .Matched { link: "$BASE/details/${link.item}" }
+    }
+    .Matched { link: download_url(link.item, link.file_path) }
+}
+
+/// A link the way we write it, so the same thing always has the same link. `.None` when it isn't one.
+pub fn clean(text: str) -> Option<str> {
+    if match_link(text) is .Matched { link } { .Some(link.clone()) } else { .None }
+}

@@ -1,0 +1,314 @@
+namespace downloader.mediafire
+
+/// Maximum subfolder recursion depth when listing nested MediaFire folders.
+const MAX_DEPTH: u64 = 64
+/// Upper bound on pagination chunks fetched for a single folder content listing.
+const MAX_CHUNKS: u64 = 1000
+/// Default backoff when MediaFire serves a rate-limit captcha page.
+const CAPTCHA_WAIT_SECONDS: u64 = 300
+
+/// Lists a MediaFire file or folder link via the Core API 1.5 (with HTML page fallback for single files).
+pub fn list(link: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let parsed = Link.parse(link) ?? fail .Broken { message: "this isn't a link to a file or folder on MediaFire" }
+    if parsed.is_folder { list_folder(parsed.key)? } else { list_file(parsed.key)? }
+}
+
+priv fn list_folder(folder_key: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let info_resp = api_get("$API/folder/get_info.php?folder_key=$folder_key&response_format=json")?
+    let info = info_resp.get("folder_info") ?? fail .Failed { message: "MediaFire sent no folder info" }
+    let raw_title = json_str(info, "name").trim().clone()
+    let title = if raw_title.is_empty() { folder_key.clone() } else { raw_title }
+    let root_folder = sanitize_folder(title)
+    let file_count = json_u64_opt(info, "file_count")
+    let folder_count = json_u64_opt(info, "folder_count")
+
+    let files: Vec<downloader.sites.RemoteFile> = []
+    let visited: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    visited.insert(folder_key.clone(), true)
+
+    collect_folder(folder_key, root_folder, file_count, folder_count, 0u64, mut visited, mut files)?
+    downloader.sites.Listing { name: title, files }
+}
+
+priv fn collect_folder(
+    folder_key: str,
+    folder_path: str,
+    file_count: Option<u64>,
+    folder_count: Option<u64>,
+    depth: u64,
+    mut visited: std.BTreeMap<str, bool>,
+    mut files: Vec<downloader.sites.RemoteFile>,
+) needs { downloader.sites.Http } fails { downloader.sites.Error } {
+    let should_fetch_files = if file_count is .Some(n) { n > 0 } else { true }
+    if should_fetch_files {
+        let chunk = 1u64
+        while chunk <= MAX_CHUNKS {
+            let resp = api_get(
+                "$API/folder/get_content.php?folder_key=$folder_key&content_type=files&chunk=$chunk&response_format=json",
+            )?
+            let content = resp.get("folder_content") ?? break
+            let items = json_list(content, "files")
+            if items.is_empty() { break }
+            for i in 0..items.len() {
+                let item = items[i]
+                let qk = json_str(item, "quickkey")
+                if !is_key(qk) { continue }
+                let fname = json_str(item, "filename").trim().clone()
+                if fname.is_empty() { continue }
+                let fsize = json_u64(item, "size")
+                files.push(downloader.sites.RemoteFile {
+                    id: qk.clone(),
+                    name: fname,
+                    folder: folder_path.clone(),
+                    size: fsize,
+                    source: qk,
+                })
+            }
+            if !has_more_chunks(content) { break }
+            chunk += 1
+        }
+    }
+
+    let should_fetch_folders = depth < MAX_DEPTH && (if folder_count is .Some(n) { n > 0 } else { true })
+    if should_fetch_folders {
+        let chunk = 1u64
+        while chunk <= MAX_CHUNKS {
+            let resp = api_get(
+                "$API/folder/get_content.php?folder_key=$folder_key&content_type=folders&chunk=$chunk&response_format=json",
+            )?
+            let content = resp.get("folder_content") ?? break
+            let items = json_list(content, "folders")
+            if items.is_empty() { break }
+            for i in 0..items.len() {
+                let sub = items[i]
+                let sub_key = json_str(sub, "folderkey")
+                if !is_key(sub_key) { continue }
+                if visited.get_cloned(sub_key) is .Some(_) { continue }
+                visited.insert(sub_key.clone(), true)
+
+                let raw_name = json_str(sub, "name").trim().clone()
+                let sub_name = if raw_name.is_empty() { sub_key.clone() } else { raw_name }
+                let segment = sanitize_folder(sub_name)
+                let sub_path = if folder_path.is_empty() { segment } else { "$folder_path/$segment" }
+                let sub_fc = json_u64_opt(sub, "file_count")
+                let sub_dc = json_u64_opt(sub, "folder_count")
+                collect_folder(sub_key, sub_path, sub_fc, sub_dc, depth + 1, mut visited, mut files)?
+            }
+            if !has_more_chunks(content) { break }
+            chunk += 1
+        }
+    }
+}
+
+priv fn list_file(quick_key: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let api_result = try {
+        api_get("$API/file/get_info.php?quick_key=$quick_key&response_format=json")?
+    }
+    match api_result {
+        .Ok(resp) => {
+            if extract_api_file_info(resp) is .Some(info) {
+                let pw = std.text.ascii_lower_str(json_str(info, "password_protected").trim())
+                if pw == "yes" || pw == "true" || pw == "1" {
+                    fail .Broken { message: "this MediaFire file is password-protected" }
+                }
+                let name = json_str(info, "filename").trim().clone()
+                if !name.is_empty() {
+                    let size = json_u64(info, "size")
+                    let file = downloader.sites.RemoteFile {
+                        id: quick_key.clone(),
+                        name: name.clone(),
+                        folder: "",
+                        size,
+                        source: quick_key.clone(),
+                    }
+                    return downloader.sites.Listing { name, files: [file] }
+                }
+            }
+        }
+        .Err(err) => {
+            if err is .Broken { .. } || err is .Wait { .. } || err is .Stopped {
+                fail err
+            }
+        }
+    }
+    list_file_from_page(quick_key)?
+}
+
+priv fn extract_api_file_info(resp: std.json.Value) -> Option<std.json.Value> {
+    if (try resp.get("file_info")) is .Ok(info) {
+        if info is .Object { .. } { return .Some(info) }
+    }
+    let infos = json_list(resp, "file_infos")
+    if !infos.is_empty() { return .Some(infos[0].clone()) }
+    .None
+}
+
+priv fn list_file_from_page(quick_key: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let html = fetch_file_page(quick_key)?
+    if is_password_html(html) {
+        fail .Broken { message: "this MediaFire file is password-protected" }
+    }
+    let name = match extract_page_filename(html) {
+        .Some(n) => n,
+        .None => {
+            if is_captcha_html(html) {
+                fail .Wait { message: "MediaFire requires a captcha; retrying later", seconds: CAPTCHA_WAIT_SECONDS }
+            }
+            fail .Failed { message: "MediaFire sent no file name" }
+        }
+    }
+    let size = extract_page_size(html)
+    let file = downloader.sites.RemoteFile {
+        id: quick_key.clone(),
+        name: name.clone(),
+        folder: "",
+        size,
+        source: quick_key.clone(),
+    }
+    downloader.sites.Listing { name, files: [file] }
+}
+
+priv fn api_get(url: str) -> std.json.Value
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let req = downloader.sites.Request { method: .Get, url: url.clone() }
+    let (_, resp) = downloader.sites.request_follow(req)?
+    if (try std.json.Value.parse_bytes(resp.body)) is .Ok(doc) {
+        if (try doc.get("response")) is .Ok(inner) {
+            let result = json_str(inner, "result")
+            if !result.is_empty() && result != "Success" {
+                let code = json_u64(inner, "error")
+                let msg = json_str(inner, "message").trim().clone()
+                fail map_api_error(code, msg, resp.status, resp.headers)
+            }
+            if resp.status != 200 {
+                fail downloader.sites.status_error(resp.status, resp.headers)
+            }
+            if result != "Success" {
+                fail .Failed { message: "MediaFire sent an unexpected response" }
+            }
+            return inner
+        }
+    }
+    if resp.status != 200 {
+        fail downloader.sites.status_error(resp.status, resp.headers)
+    }
+    fail .Failed { message: "MediaFire sent something that isn't JSON" }
+}
+
+priv fn map_api_error(code: u64, msg: str, http_status: u16, headers: [downloader.sites.Header]) -> downloader.sites.Error {
+    if http_status == 429 || http_status == 503 {
+        return downloader.sites.status_error(http_status, headers)
+    }
+    match code {
+        110 | 111 | 112 | 114 | 129 | 173 | 178 | 180 | 201 => {
+            .Broken { message: if msg.is_empty() { "it isn't on MediaFire anymore" } else { "MediaFire: $msg" } }
+        }
+        104 | 105 => {
+            .Broken { message: if msg.is_empty() { "MediaFire requires authentication for this link" } else { "MediaFire: $msg" } }
+        }
+        _ => {
+            if http_status == 400 || http_status == 403 || http_status == 404 || http_status == 410 {
+                .Broken { message: if msg.is_empty() { "it isn't on MediaFire anymore" } else { "MediaFire: $msg" } }
+            } else if http_status != 200 {
+                downloader.sites.status_error(http_status, headers)
+            } else {
+                .Failed { message: if msg.is_empty() { "MediaFire returned an error" } else { "MediaFire: $msg" } }
+            }
+        }
+    }
+}
+
+priv fn has_more_chunks(content: std.json.Value) -> bool {
+    let more = std.text.ascii_lower_str(json_str(content, "more_chunks").trim())
+    more == "yes" || more == "true" || more == "1"
+}
+
+priv fn json_list(doc: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = doc.get(key) ?? return out
+    if found is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn json_str(doc: std.json.Value, key: str) -> str {
+    if (try doc.get(key)) is .Ok(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn json_u64_opt(doc: std.json.Value, key: str) -> Option<u64> {
+    let v = doc.get(key) ?? return .None
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    let s = v.as_str() ?? return .None
+    let n = std.num.parse_u64(s.trim()) ?? return .None
+    .Some(n)
+}
+
+priv fn json_u64(doc: std.json.Value, key: str) -> u64 {
+    json_u64_opt(doc, key) ?? 0u64
+}
+
+priv fn extract_page_filename(html: str) -> Option<str> {
+    if downloader.sites.between(html, "<div class=\"filename\">", "</div>") is .Some(raw) {
+        if clean_filename(raw) is .Some(name) { return .Some(name) }
+    }
+    if downloader.sites.between(html, "<div class=\"dl-btn-label\" title=\"", "\"") is .Some(raw) {
+        if clean_filename(raw) is .Some(name) { return .Some(name) }
+    }
+    if downloader.sites.between(html, "<meta property=\"og:title\" content=\"", "\"") is .Some(raw) {
+        if clean_filename(raw) is .Some(name) { return .Some(name) }
+    }
+    .None
+}
+
+priv fn clean_filename(raw: str) -> Option<str> {
+    let name = downloader.sites.html_unescape(raw).trim().clone()
+    if name.is_empty() { return .None }
+    if std.text.ascii_lower_str(name) == "mediafire" { return .None }
+    .Some(name)
+}
+
+priv fn extract_page_size(html: str) -> u64 {
+    if downloader.sites.between(html, "File size: <span>", "</span>") is .Some(raw) {
+        let sz = downloader.sites.parse_human_size(downloader.sites.html_unescape(raw))
+        if sz > 0 { return sz }
+    }
+    let lower = std.text.ascii_lower_str(html)
+    if (try lower.find("file size:")) is .Ok(pos) {
+        if (try lower.find_from("<span>", pos)) is .Ok(s_start) {
+            let content_start = s_start + 6
+            if (try lower.find_from("</span>", content_start)) is .Ok(s_end) {
+                let sz = downloader.sites.parse_human_size(downloader.sites.html_unescape(html[content_start..s_end].clone()))
+                if sz > 0 { return sz }
+            }
+        }
+    }
+    if downloader.sites.between(html, "Download (", ")") is .Some(raw) {
+        let sz = downloader.sites.parse_human_size(downloader.sites.html_unescape(raw))
+        if sz > 0 { return sz }
+    }
+    0u64
+}
+
+priv fn sanitize_folder(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len())
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c < ' ' || c == '\u{7f}' {
+            out.push_str("_")
+        } else {
+            out.push_char(c)
+        }
+    }
+    let clean = out.finish().trim().clone()
+    if clean.is_empty() || clean == "." || clean == ".." { return "_" }
+    clean
+}

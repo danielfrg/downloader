@@ -1,0 +1,237 @@
+namespace downloader.pixeldrain
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "matches file and list links and claims host" {
+    assert match_link("pixeldrain.com/u/abc123") == .Matched { link: "https://pixeldrain.com/u/abc123" }
+    assert match_link("https://pixeldrain.com/u/abc123?download") == .Matched { link: "https://pixeldrain.com/u/abc123" }
+    assert match_link("www.pixeldrain.com/api/file/abc123") == .Matched { link: "https://pixeldrain.com/u/abc123" }
+    assert match_link("http://www.pixeldra.in/u/AbC_123-x/") == .Matched { link: "https://pixeldrain.com/u/AbC_123-x" }
+    assert match_link("pixeldrain.com/l/list99") == .Matched { link: "https://pixeldrain.com/l/list99" }
+    assert match_link("https://pixeldrain.com/l/list99#item=0") == .Matched { link: "https://pixeldrain.com/l/list99" }
+    assert match_link("https://pixeldrain.com/api/list/list99") == .Matched { link: "https://pixeldrain.com/l/list99" }
+
+    for bad in [
+        "https://pixeldrain.com/about",
+        "https://pixeldrain.com/",
+        "https://pixeldrain.com",
+        "https://pixeldrain.com/u/",
+        "https://pixeldrain.com/u/bad!id",
+        "https://pixeldrain.com/u/abc123/extra",
+        "https://pixeldrain.com/l/",
+        "https://pixeldrain.com/api/file/",
+        "https://pixeldrain.com/api/file/abc123/extra",
+        "https://pixeldrain.com/u/${"a".repeat(65)}",
+    ] {
+        assert match_link(bad) == .Invalid
+    }
+
+    for other in [
+        "",
+        "https://example.com/u/abc123",
+        "https://pixeldrain.com.example.com/u/abc123",
+    ] {
+        assert match_link(other) == .Other
+    }
+}
+
+test "lists single file from api/file/{id}/info" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"id\":\"abc123\",\"name\":\"archive.tar.gz\",\"size\":4096}"),
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"success\":false,\"value\":\"file_not_found\",\"message\":\"The file you requested could not be found\"}"),
+        scripted(404, [hdr("Content-Type", "application/json")], "{\"success\":false,\"value\":\"not_found\"}"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://pixeldrain.com/u/abc123")?
+        assert listing.name == "archive.tar.gz"
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "abc123"
+        assert listing.files[0].name == "archive.tar.gz"
+        assert listing.files[0].folder == ""
+        assert listing.files[0].size == 4096u64
+        assert listing.files[0].source == "abc123"
+
+        assert (try list("https://pixeldrain.com/u/missing1")).err() is .Some(.Broken { .. })
+        assert (try list("https://pixeldrain.com/u/missing2")).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 3
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://pixeldrain.com/api/file/abc123/info"
+    assert reqs[1].url == "https://pixeldrain.com/api/file/missing1/info"
+    assert reqs[2].url == "https://pixeldrain.com/api/file/missing2/info"
+}
+
+test "lists folder from api/list/{id}" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"success\":true,\"id\":\"list99\",\"title\":\"Show / Season 1\",\"files\":[{\"id\":\"f1\",\"name\":\"ep1.mkv\",\"size\":1024},{\"id\":\"f2\",\"name\":\"ep2.mkv\",\"size\":2048}]}"),
+        scripted(404, [hdr("Content-Type", "application/json")], "{\"success\":false,\"value\":\"not_found\"}"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://pixeldrain.com/l/list99")?
+        assert listing.name == "Show / Season 1"
+        assert listing.files.len() == 2
+
+        assert listing.files[0].id == "f1"
+        assert listing.files[0].name == "ep1.mkv"
+        assert listing.files[0].folder == "Show _ Season 1"
+        assert listing.files[0].size == 1024u64
+        assert listing.files[0].source == "f1"
+
+        assert listing.files[1].id == "f2"
+        assert listing.files[1].name == "ep2.mkv"
+        assert listing.files[1].folder == "Show _ Season 1"
+        assert listing.files[1].size == 2048u64
+        assert listing.files[1].source == "f2"
+
+        assert (try list("https://pixeldrain.com/l/gone99")).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 2
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://pixeldrain.com/api/list/list99"
+    assert reqs[1].url == "https://pixeldrain.com/api/list/gone99"
+}
+
+test "fetches file from api/file/{id} with resume" {
+    let state = FakeHttpState.new([
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "efghij"),
+        scripted(403, [hdr("Content-Type", "application/json")], "{\"success\":false,\"value\":\"file_rate_limited_captcha_required\"}"),
+        scripted(404, [hdr("Content-Type", "application/json")], "{\"success\":false,\"value\":\"not_found\"}"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/part", "abcd")?
+        let got = fetch("abc123", "/part", { _ => true })?
+        assert got == 10u64
+        assert std.sys.Fs.read_text("/part")? == "abcdefghij"
+
+        let limited = (try fetch("abc123", "/other", { _ => true })).err()
+        assert limited is .Some(.Wait { .. })
+
+        let gone = (try fetch("missing1", "/missing", { _ => true })).err()
+        assert gone is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 3
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://pixeldrain.com/api/file/abc123"
+    assert downloader.sites.header(reqs[0].headers, "range") == .Some("bytes=4-")
+    assert reqs[1].url == "https://pixeldrain.com/api/file/abc123"
+    assert reqs[2].url == "https://pixeldrain.com/api/file/missing1"
+}
+
+test "Sites.Live wires pixeldrain as a named host and rejects invalid pixeldrain links" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"id\":\"abc123\",\"name\":\"demo.bin\",\"size\":4,\"success\":true}"),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://pixeldrain.com/about") is .None
+            let cleaned = downloader.services.Sites.clean("www.pixeldrain.com/api/file/abc123") ?? { assert false; return }
+            assert cleaned == "https://pixeldrain.com/u/abc123"
+            assert downloader.services.Sites.site(cleaned) == "pixeldrain"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "demo.bin"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "abc123"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("pixeldrain", listed.files[0].source, "/out.bin", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.bin")? == "data"
+        }
+    }
+}

@@ -1,0 +1,53 @@
+namespace downloader.direct
+
+/// Probes a direct HTTP/HTTPS link (HEAD, falling back to Range GET) and returns a single-file listing.
+pub fn list(link: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let cleaned = clean(link) ?? fail .Broken { message: "this isn't an HTTP link" }
+    let (final_url, status, headers) = downloader.sites.probe(cleaned, [])?
+    if status != 200 && status != 206 {
+        fail downloader.sites.status_error(status, headers)
+    }
+
+    if downloader.sites.header(headers, "content-type") is .Some(ct)
+        && downloader.sites.is_html_content_type(ct)
+        && !downloader.sites.is_attachment_disposition(headers) {
+        fail .Broken { message: "this link is a web page, not a file" }
+    }
+
+    let name = filename_of(headers, final_url)
+    let size = size_of(status, headers)
+    let file = downloader.sites.RemoteFile {
+        id: cleaned.clone(),
+        name: name.clone(),
+        folder: "",
+        size,
+        source: cleaned,
+    }
+    downloader.sites.Listing { name, files: [file] }
+}
+
+priv fn filename_of(headers: [downloader.sites.Header], final_url: str) -> str {
+    if downloader.sites.header(headers, "content-disposition") is .Some(cd) {
+        if downloader.sites.content_disposition_filename(cd) is .Some(name) && !name.is_empty() {
+            return name
+        }
+    }
+    let from_url = downloader.sites.url_filename(final_url)
+    if !from_url.is_empty() { return from_url }
+    "download"
+}
+
+priv fn size_of(status: u16, headers: [downloader.sites.Header]) -> u64 {
+    if status == 206 {
+        if downloader.sites.header(headers, "content-range") is .Some(cr) {
+            return downloader.sites.parse_content_range_total(cr) ?? 0u64
+        }
+        return 0u64
+    }
+    if downloader.sites.header(headers, "content-length") is .Some(cl) {
+        return std.num.parse_u64(cl.trim()) ?? 0u64
+    }
+    0u64
+}

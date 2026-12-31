@@ -1,0 +1,592 @@
+namespace downloader.sites
+
+/// One scripted response for `FakeHttp`.
+struct Scripted {
+    status: u16,
+    headers: Vec<Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<Request>,
+    next: u64,
+    chunks_delivered: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0, chunks_delivered: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn FakeHttpState.chunks_sent(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> u64 {
+    std.sync.Shared.with_mutex(state, { mut s => s.chunks_delivered })
+}
+
+fn scripted(status: u16, move headers: Vec<Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn scripted_chunks(status: u16, move headers: Vec<Header>, chunks: [str]) -> Scripted {
+    Scripted { status, headers, chunks: [std.bytes.of_str(c) for c in chunks] }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): Http {
+    fn send(req: Request) -> Response fails { Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: Request, on_head: |u16, [Header]| -> bool, on_chunk: |[u8]| -> bool) fails { Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            std.sync.Shared.with_mutex(state, { mut s => s.chunks_delivered += 1 })
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer FakeHostLookup(addrs: Vec<str>): http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { addrs.clone() }
+}
+
+test "resolve_allowed rejects dns answers with loopback or link-local ips" {
+    provide { FakeHostLookup(["127.0.0.1"]) } {
+        assert (try resolve_allowed("https://files.example/a.bin")).err() is .Some(.Broken { .. })
+    }
+    provide { FakeHostLookup(["169.254.169.254"]) } {
+        assert (try resolve_allowed("https://files.example/a.bin")).err() is .Some(.Broken { .. })
+    }
+    provide { FakeHostLookup(["::1"]) } {
+        assert (try resolve_allowed("https://files.example/a.bin")).err() is .Some(.Broken { .. })
+    }
+    provide { FakeHostLookup(["192.0.2.10", "127.0.0.1"]) } {
+        assert (try resolve_allowed("https://files.example/a.bin")).err() is .Some(.Broken { .. })
+    }
+    provide { FakeHostLookup(["192.168.1.10"]) } {
+        assert resolve_allowed("https://files.example/a.bin")? == ["192.168.1.10"]
+    }
+    provide { FakeHostLookup(["192.0.2.10"]) } {
+        assert resolve_allowed("https://files.example/a.bin")? == ["192.0.2.10"]
+    }
+}
+
+test "ssrf blocks loopback and link-local but allows lan and public" {
+    for blocked in ["127.0.0.1", "127.1.2.3", "localhost", "LOCALHOST.", "sub.localhost", "0.0.0.0", "169.254.169.254", "::1", "[::1]", "::", "fe80::1", "fe80::1%eth0", "::ffff:127.0.0.1"] {
+        assert !is_allowed_host(blocked)
+    }
+    for allowed in ["192.168.1.10", "10.0.0.5", "172.16.0.2", "192.0.2.10", "example.com"] {
+        assert is_allowed_host(allowed)
+    }
+
+    for blocked_ip in ["127.0.0.1", "0.0.0.0", "169.254.169.254", "::1", "::", "fe80::1", "::ffff:169.254.169.254"] {
+        let ip = std.sys.IpAddr.parse(blocked_ip)?
+        assert !is_allowed_ip(ip)
+    }
+    for allowed_ip in ["192.168.1.10", "10.0.0.5", "172.16.0.2", "192.0.2.10"] {
+        let ip = std.sys.IpAddr.parse(allowed_ip)?
+        assert is_allowed_ip(ip)
+    }
+}
+
+test "redirect into loopback or link-local fails with broken" {
+    let state1 = FakeHttpState.new([
+        scripted(302, [Header { name: "Location", value: "http://127.0.0.1:8090/api/downloads" }], ""),
+        scripted(200, [], "should not run"),
+    ])
+    defer FakeHttpState.close(move state1)
+    provide { FakeHttp(state1) } {
+        let req = Request { method: .Get, url: "https://a.example/start", headers: [], body: .None, content_type: .None }
+        let res = try request_follow(req)
+        assert res.err() is .Some(.Broken { .. })
+    }
+    assert FakeHttpState.recorded(state1).len() == 1
+
+    let state2 = FakeHttpState.new([
+        scripted(302, [Header { name: "Location", value: "http://169.254.169.254/latest" }], ""),
+        scripted(200, [], "should not run"),
+    ])
+    defer FakeHttpState.close(move state2)
+    provide { FakeHttp(state2) } {
+        let req = Request { method: .Get, url: "https://a.example/start", headers: [], body: .None, content_type: .None }
+        let res = try request_follow(req)
+        assert res.err() is .Some(.Broken { .. })
+    }
+    assert FakeHttpState.recorded(state2).len() == 1
+}
+
+test "cross-host redirect strips authorization and cookie" {
+    let state_cross = FakeHttpState.new([
+        scripted(302, [Header { name: "Location", value: "https://b.example/dl" }], ""),
+        scripted(200, [], "ok"),
+    ])
+    defer FakeHttpState.close(move state_cross)
+    provide { FakeHttp(state_cross) } {
+        let req = Request {
+            method: .Get,
+            url: "https://a.example/file",
+            headers: [
+                Header { name: "Authorization", value: "Bearer secret" },
+                Header { name: "Cookie", value: "tok=1" },
+                Header { name: "X-Keep", value: "yes" },
+            ],
+            body: .None,
+            content_type: .None,
+        }
+        let (final_url, resp) = request_follow(req)?
+        assert final_url == "https://b.example/dl"
+        assert resp.status == 200
+    }
+    let reqs_cross = FakeHttpState.recorded(state_cross)
+    assert reqs_cross.len() == 2
+    assert header(reqs_cross[1].headers, "authorization") is .None
+    assert header(reqs_cross[1].headers, "cookie") is .None
+    assert header(reqs_cross[1].headers, "x-keep") == .Some("yes")
+
+    let state_same = FakeHttpState.new([
+        scripted(302, [Header { name: "Location", value: "/v2" }], ""),
+        scripted(200, [], "ok"),
+    ])
+    defer FakeHttpState.close(move state_same)
+    provide { FakeHttp(state_same) } {
+        let req = Request {
+            method: .Get,
+            url: "https://a.example/file",
+            headers: [
+                Header { name: "Authorization", value: "Bearer secret" },
+                Header { name: "Cookie", value: "tok=1" },
+            ],
+            body: .None,
+            content_type: .None,
+        }
+        let (final_url, _) = request_follow(req)?
+        assert final_url == "https://a.example/v2"
+    }
+    let reqs_same = FakeHttpState.recorded(state_same)
+    assert reqs_same.len() == 2
+    assert header(reqs_same[1].headers, "authorization") == .Some("Bearer secret")
+    assert header(reqs_same[1].headers, "cookie") == .Some("tok=1")
+
+    // POST -> GET on 302 drops body; POST preserved on 307.
+    let state_post = FakeHttpState.new([
+        scripted(307, [Header { name: "Location", value: "/step2" }], ""),
+        scripted(302, [Header { name: "Location", value: "/done" }], ""),
+        scripted(200, [], "ok"),
+    ])
+    defer FakeHttpState.close(move state_post)
+    provide { FakeHttp(state_post) } {
+        let req = Request {
+            method: .Post,
+            url: "https://a.example/step1",
+            headers: [],
+            body: .Some("a=1"),
+            content_type: .Some("application/x-www-form-urlencoded"),
+        }
+        let (final_url, _) = request_follow(req)?
+        assert final_url == "https://a.example/done"
+    }
+    let reqs_post = FakeHttpState.recorded(state_post)
+    assert reqs_post.len() == 3
+    assert reqs_post[1].method == .Post
+    assert reqs_post[1].body == .Some("a=1")
+    assert reqs_post[2].method == .Get
+    assert reqs_post[2].body is .None
+}
+
+test "relative redirect and hop limit" {
+    let state_rel = FakeHttpState.new([
+        scripted(302, [Header { name: "Location", value: "/next/file.bin" }], ""),
+        scripted(200, [], "data"),
+    ])
+    defer FakeHttpState.close(move state_rel)
+    provide { FakeHttp(state_rel) } {
+        let req = Request { method: .Get, url: "https://a.example/dir/start", headers: [], body: .None, content_type: .None }
+        let (final_url, resp) = request_follow(req)?
+        assert final_url == "https://a.example/next/file.bin"
+        assert resp.status == 200
+    }
+
+    let loop_replies: Vec<Scripted> = []
+    for i in 0..12 {
+        loop_replies.push(scripted(302, [Header { name: "Location", value: "/hop-$i" }], ""))
+    }
+    let state_loop = FakeHttpState.new(move loop_replies)
+    defer FakeHttpState.close(move state_loop)
+    provide { FakeHttp(state_loop) } {
+        let req = Request { method: .Get, url: "https://a.example/start", headers: [], body: .None, content_type: .None }
+        let res = try request_follow(req)
+        assert res.err() is .Some(.Failed { .. })
+    }
+    assert FakeHttpState.recorded(state_loop).len() == 11
+}
+
+test "download resumes on 206 and verifies content-length" {
+    let state = FakeHttpState.new([
+        scripted(
+            206,
+            [
+                Header { name: "Content-Range", value: "bytes 4-9/10" },
+                Header { name: "Content-Length", value: "6" },
+            ],
+            "efghij",
+        ),
+    ])
+    defer FakeHttpState.close(move state)
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/part", "abcd")?
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        let got = download("https://a.example/file.bin", "/part", opts, { _ => true })?
+        assert got == 10u64
+        assert std.sys.Fs.read_text("/part")? == "abcdefghij"
+    }
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 1
+    assert header(reqs[0].headers, "range") == .Some("bytes=4-")
+
+    // Truncated body must fail content-length verification.
+    let state_short = FakeHttpState.new([
+        scripted(
+            206,
+            [
+                Header { name: "Content-Range", value: "bytes 4-9/10" },
+                Header { name: "Content-Length", value: "6" },
+            ],
+            "efg",
+        ),
+    ])
+    defer FakeHttpState.close(move state_short)
+    provide { std.sys.MemFs, FakeHttp(state_short) } {
+        std.sys.write_text("/part", "abcd")?
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        let res = try download("https://a.example/file.bin", "/part", opts, { _ => true })
+        assert res.err() is .Some(.Failed { .. })
+    }
+
+    // 206 with missing, unparseable, or wrong-offset Content-Range truncates .part and retries once without Range.
+    let bad_206_cases: Vec<(Vec<Header>, str)> = [
+        ([Header { name: "Content-Length", value: "4" }], "123456"),
+        ([Header { name: "Content-Range", value: "nonsense" }, Header { name: "Content-Length", value: "4" }], "abcdef"),
+        ([Header { name: "Content-Range", value: "bytes 0-3/4" }, Header { name: "Content-Length", value: "4" }], "uvwxyz"),
+    ]
+    for case in bad_206_cases {
+        let state_bad_206 = FakeHttpState.new([
+            scripted(206, case.0.clone(), "wxyz"),
+            scripted(200, [Header { name: "Content-Length", value: "6" }], case.1),
+        ])
+        defer FakeHttpState.close(move state_bad_206)
+        provide { std.sys.MemFs, FakeHttp(state_bad_206) } {
+            std.sys.write_text("/part", "abcd")?
+            let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+            let got = download("https://a.example/file.bin", "/part", opts, { _ => true })?
+            assert got == 6u64
+            assert std.sys.Fs.read_text("/part")? == case.1
+        }
+        let reqs_bad = FakeHttpState.recorded(state_bad_206)
+        assert reqs_bad.len() == 2
+        assert header(reqs_bad[0].headers, "range") == .Some("bytes=4-")
+        assert header(reqs_bad[1].headers, "range") is .None
+    }
+
+    // If the non-Range retry after a bad 206 itself fails, download fails cleanly without looping.
+    let state_bad_206_retry_500 = FakeHttpState.new([
+        scripted(206, [Header { name: "Content-Range", value: "bytes 0-3/4" }, Header { name: "Content-Length", value: "4" }], "wxyz"),
+        scripted(500, [], ""),
+    ])
+    defer FakeHttpState.close(move state_bad_206_retry_500)
+    provide { std.sys.MemFs, FakeHttp(state_bad_206_retry_500) } {
+        std.sys.write_text("/part", "abcd")?
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        assert (try download("https://a.example/file.bin", "/part", opts, { _ => true })).err() is .Some(.Failed { .. })
+        assert std.sys.Fs.read_text("/part")? == ""
+    }
+    let reqs_retry_500 = FakeHttpState.recorded(state_bad_206_retry_500)
+    assert reqs_retry_500.len() == 2
+    assert header(reqs_retry_500[0].headers, "range") == .Some("bytes=4-")
+    assert header(reqs_retry_500[1].headers, "range") is .None
+
+    let state_bad_206_retry_bad_range = FakeHttpState.new([
+        scripted(206, [Header { name: "Content-Range", value: "nonsense" }, Header { name: "Content-Length", value: "4" }], "wxyz"),
+        scripted(206, [Header { name: "Content-Range", value: "bytes 2-5/6" }, Header { name: "Content-Length", value: "4" }], "wxyz"),
+    ])
+    defer FakeHttpState.close(move state_bad_206_retry_bad_range)
+    provide { std.sys.MemFs, FakeHttp(state_bad_206_retry_bad_range) } {
+        std.sys.write_text("/part", "abcd")?
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        assert (try download("https://a.example/file.bin", "/part", opts, { _ => true })).err() is .Some(.Failed { .. })
+        assert std.sys.Fs.read_text("/part")? == ""
+    }
+    let reqs_retry_bad = FakeHttpState.recorded(state_bad_206_retry_bad_range)
+    assert reqs_retry_bad.len() == 2
+    assert header(reqs_retry_bad[1].headers, "range") is .None
+}
+
+test "download truncates and restarts on 200 or mismatched 416" {
+    let state_200 = FakeHttpState.new([
+        scripted(200, [Header { name: "Content-Length", value: "6" }], "123456"),
+    ])
+    defer FakeHttpState.close(move state_200)
+    provide { std.sys.MemFs, FakeHttp(state_200) } {
+        std.sys.write_text("/part", "abcd")?
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        let got = download("https://a.example/file.bin", "/part", opts, { _ => true })?
+        assert got == 6u64
+        assert std.sys.Fs.read_text("/part")? == "123456"
+    }
+
+    let state_416 = FakeHttpState.new([
+        scripted(416, [Header { name: "Content-Range", value: "bytes */2" }], ""),
+        scripted(200, [Header { name: "Content-Length", value: "2" }], "12"),
+    ])
+    defer FakeHttpState.close(move state_416)
+    provide { std.sys.MemFs, FakeHttp(state_416) } {
+        std.sys.write_text("/part", "abcd")?
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        let got = download("https://a.example/file.bin", "/part", opts, { _ => true })?
+        assert got == 2u64
+        assert std.sys.Fs.read_text("/part")? == "12"
+    }
+    let reqs_416 = FakeHttpState.recorded(state_416)
+    assert reqs_416.len() == 2
+    assert header(reqs_416[0].headers, "range") == .Some("bytes=4-")
+    assert header(reqs_416[1].headers, "range") is .None
+
+    // 416 with matching total means file is already complete.
+    let state_done = FakeHttpState.new([
+        scripted(416, [Header { name: "Content-Range", value: "bytes */4" }], ""),
+    ])
+    defer FakeHttpState.close(move state_done)
+    provide { std.sys.MemFs, FakeHttp(state_done) } {
+        std.sys.write_text("/part", "abcd")?
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        let got = download("https://a.example/file.bin", "/part", opts, { _ => true })?
+        assert got == 4u64
+        assert std.sys.Fs.read_text("/part")? == "abcd"
+    }
+}
+
+test "download accepts chunked response without content-length" {
+    let state = FakeHttpState.new([
+        scripted_chunks(200, [Header { name: "Transfer-Encoding", value: "chunked" }], ["ab", "cd"]),
+    ])
+    defer FakeHttpState.close(move state)
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        let got = download("https://a.example/file.bin", "/part", opts, { _ => true })?
+        assert got == 4u64
+        assert std.sys.Fs.read_text("/part")? == "abcd"
+    }
+}
+
+test "download rejects text/html unless allowed" {
+    let state_reject = FakeHttpState.new([
+        scripted(200, [Header { name: "Content-Type", value: "text/html; charset=utf-8" }], "<html>error</html>"),
+    ])
+    defer FakeHttpState.close(move state_reject)
+    provide { std.sys.MemFs, FakeHttp(state_reject) } {
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: false }
+        let res = try download("https://a.example/file.bin", "/part", opts, { _ => true })
+        assert res.is_err()
+    }
+
+    let state_allow = FakeHttpState.new([
+        scripted(200, [Header { name: "Content-Type", value: "text/html; charset=utf-8" }], "<html>ok</html>"),
+    ])
+    defer FakeHttpState.close(move state_allow)
+    provide { std.sys.MemFs, FakeHttp(state_allow) } {
+        let opts = DownloadOptions { headers: [], resume: true, allow_html: true }
+        let got = download("https://a.example/page.html", "/page", opts, { _ => true })?
+        assert got == 15u64
+        assert std.sys.Fs.read_text("/page")? == "<html>ok</html>"
+    }
+}
+
+test "download stops cleanly when on_progress returns false and follows redirects safely" {
+    let state_stop = FakeHttpState.new([
+        scripted_chunks(200, [Header { name: "Content-Length", value: "4" }], ["ab", "cd"]),
+    ])
+    defer FakeHttpState.close(move state_stop)
+    provide { std.sys.MemFs, FakeHttp(state_stop) } {
+        let opts = DownloadOptions { headers: [], resume: false, allow_html: false }
+        let res = try download("https://a.example/file.bin", "/stop", opts, { _ => false })
+        assert res.err() == .Some(.Stopped)
+    }
+    assert FakeHttpState.chunks_sent(state_stop) == 1
+
+    let state_redir = FakeHttpState.new([
+        scripted(302, [Header { name: "Location", value: "https://cdn.example/dl.bin" }], ""),
+        scripted(200, [Header { name: "Content-Length", value: "3" }], "xyz"),
+    ])
+    defer FakeHttpState.close(move state_redir)
+    provide { std.sys.MemFs, FakeHttp(state_redir) } {
+        let opts = DownloadOptions {
+            headers: [Header { name: "Authorization", value: "Bearer topsecret" }],
+            resume: false,
+            allow_html: false,
+        }
+        let got = download("https://a.example/file.bin", "/redir", opts, { _ => true })?
+        assert got == 3u64
+        assert std.sys.Fs.read_text("/redir")? == "xyz"
+    }
+    let reqs_redir = FakeHttpState.recorded(state_redir)
+    assert reqs_redir.len() == 2
+    assert header(reqs_redir[1].headers, "authorization") is .None
+
+    let state_ssrf = FakeHttpState.new([
+        scripted(302, [Header { name: "Location", value: "http://127.0.0.1:8090/secret" }], ""),
+        scripted(200, [], "nope"),
+    ])
+    defer FakeHttpState.close(move state_ssrf)
+    provide { std.sys.MemFs, FakeHttp(state_ssrf) } {
+        let opts = DownloadOptions { headers: [], resume: false, allow_html: false }
+        let res = try download("https://a.example/file.bin", "/ssrf", opts, { _ => true })
+        assert res.err() is .Some(.Broken { .. })
+    }
+    assert FakeHttpState.recorded(state_ssrf).len() == 1
+}
+
+test "status mapping" {
+    let state = FakeHttpState.new([
+        scripted(404, [], ""),
+        scripted(410, [], ""),
+        scripted(429, [Header { name: "Retry-After", value: "45" }], ""),
+        scripted(503, [], ""),
+        scripted(500, [], ""),
+        scripted(429, [Header { name: "Retry-After", value: "99999999999999999" }], ""),
+    ])
+    defer FakeHttpState.close(move state)
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        let opts = DownloadOptions { headers: [], resume: false, allow_html: false }
+        assert (try download("https://a.example/1", "/f1", opts.clone(), { _ => true })).err() is .Some(.Broken { .. })
+        assert (try download("https://a.example/2", "/f2", opts.clone(), { _ => true })).err() is .Some(.Broken { .. })
+        let e429 = (try download("https://a.example/3", "/f3", opts.clone(), { _ => true })).err()
+        assert e429 is .Some(.Wait { seconds: 45, .. })
+        assert (try download("https://a.example/4", "/f4", opts.clone(), { _ => true })).err() is .Some(.Wait { .. })
+        assert (try download("https://a.example/5", "/f5", opts.clone(), { _ => true })).err() is .Some(.Failed { .. })
+        let e429_huge = (try download("https://a.example/6", "/f6", opts, { _ => true })).err()
+        assert e429_huge is .Some(.Wait { seconds: 86_400, .. })
+    }
+}
+
+test "probe falls back to range get on 405, 501, 403" {
+    for code in [405u16, 501u16, 403u16] {
+        let state = FakeHttpState.new([
+            scripted(code, [], ""),
+            scripted_chunks(206, [Header { name: "Content-Range", value: "bytes 0-0/100" }], ["x", "y"]),
+        ])
+        defer FakeHttpState.close(move state)
+        provide { FakeHttp(state) } {
+            let (final_url, status, headers) = probe("https://a.example/file.zip", [])?
+            assert final_url == "https://a.example/file.zip"
+            assert status == 206
+            assert header(headers, "content-range") == .Some("bytes 0-0/100")
+        }
+        let reqs = FakeHttpState.recorded(state)
+        assert reqs.len() == 2
+        assert reqs[0].method == .Head
+        assert reqs[1].method == .Get
+        assert header(reqs[1].headers, "range") == .Some("bytes=0-0")
+        assert FakeHttpState.chunks_sent(state) == 0
+    }
+}
+
+test "parse helpers" {
+    // LinkMatch
+    let m: LinkMatch = .Matched { link: "https://example.com/a" }
+    assert m == .Matched { link: "https://example.com/a" }
+    assert LinkMatch.Invalid != LinkMatch.Other
+
+    // parse_url & resolve_url
+    let u = parse_url("HTTPS://Example.COM:8443/a/b?x=1#frag") ?? assert false
+    assert u.scheme == "https"
+    assert u.host == "example.com"
+    assert u.port == .Some(8443u16)
+    assert u.path == "/a/b"
+    assert u.query == "x=1"
+    assert u.fragment == "frag"
+
+    assert resolve_url("https://a.example/dir/page", "/next/file.bin") == .Some("https://a.example/next/file.bin")
+    assert resolve_url("https://a.example/dir/page", "rel.bin") == .Some("https://a.example/dir/rel.bin")
+    assert resolve_url("https://a.example/dir/sub/page", "../up.bin") == .Some("https://a.example/dir/up.bin")
+    assert resolve_url("https://a.example/dir/page", "//cdn.example/x.bin") == .Some("https://cdn.example/x.bin")
+
+    // Content-Disposition
+    assert content_disposition_filename("attachment; filename=\"a b.mkv\"") == .Some("a b.mkv")
+    assert content_disposition_filename("attachment; filename*=UTF-8''my%20file.zip") == .Some("my file.zip")
+    assert content_disposition_filename("attachment; filename=\"fallback.zip\"; filename*=UTF-8''preferred%20name.zip") == .Some("preferred name.zip")
+    assert content_disposition_filename("attachment; filename=\"..\"") is .None
+    assert content_disposition_filename("attachment; filename=\".\"") is .None
+    assert content_disposition_filename("attachment; filename=\"../../..\"") is .None
+    assert content_disposition_filename("attachment; filename*=UTF-8''bad%00name.zip") is .None
+
+    // url_filename & is_html_content_type
+    assert url_filename("https://a.example/dl/my%20video.mkv?token=1") == "my video.mkv"
+    assert url_filename("https://a.example/dl/foo%2Fbar") == "bar"
+    assert url_filename("https://a.example/dl/foo%5Cbar") == "bar"
+    assert url_filename("https://a.example/dl/%2e%2e") == ""
+    assert url_filename("https://a.example/dl/%2e") == ""
+    assert url_filename("https://a.example/dl/bad%00file.bin") == ""
+    assert is_html_content_type("text/html; charset=utf-8")
+    assert is_html_content_type("application/xhtml+xml")
+    assert !is_html_content_type("application/octet-stream")
+
+    // percent_encode / percent_decode / encode_form
+    assert percent_decode("my%20file%2B1.zip") == "my file+1.zip"
+    assert percent_encode("a b&c=1") == "a%20b%26c%3D1"
+    assert encode_form([("op", "download2"), ("name", "a b")]) == "op=download2&name=a%20b"
+
+    // between
+    assert between("<a href=\"https://a.example/f\">go</a>", "href=\"", "\"") == .Some("https://a.example/f")
+    assert between("hello", "x", "y") is .None
+
+    // parse_human_size
+    assert parse_human_size("1.5 GB") == 1_610_612_736u64
+    assert parse_human_size("512 MB") == 536_870_912u64
+    assert parse_human_size("1,024 KB") == 1_048_576u64
+    assert parse_human_size("99999999999999999999 GB") == 0u64
+    let huge = "9"
+    for _ in 0..320 { huge = "${huge}9" }
+    assert parse_human_size("$huge TB") == 0u64
+
+    // html_unescape
+    assert html_unescape("a &amp; &quot;b&quot; &#39;c&#39; &#x27;d&#x27; &lt;e&gt;") == "a & \"b\" 'c' 'd' <e>"
+
+    // parse_form_inputs
+    let html = """
+    <form action="/other"><input type="hidden" name="wrong" value="1"></form>
+    <form method="POST" action="/dl" id="F1">
+        <input type="hidden" name="op" value="download2">
+        <input name='id' value='abc&amp;123'>
+        <input type="hidden" value="tok_9" name="rand">
+    </form>
+    """
+    let inputs = parse_form_inputs(html, "id=\"F1\"")
+    assert inputs == [("op", "download2"), ("id", "abc&123"), ("rand", "tok_9")]
+
+    // parse_content_range_total
+    assert parse_content_range_total("bytes 4-9/10") == .Some(10u64)
+    assert parse_content_range_total("bytes */2") == .Some(2u64)
+    assert parse_content_range_total("bytes 0-9/*") is .None
+}

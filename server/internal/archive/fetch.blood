@@ -1,0 +1,17 @@
+namespace downloader.archive
+
+/// Streams an Archive.org file identified by `source` (`<item>/<rel_path>`) to `path` with
+/// percent-encoded path segments, redirects, and resume support. Returns exact bytes written.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    let slash = source.find("/") ?? fail .Broken { message: "what is saved about this file can't be read" }
+    let item = source[0..slash].clone()
+    let rel_path = source[slash + 1..source.len()].clone()
+    if !is_item_id(item) || !is_valid_rel_path(rel_path) {
+        fail .Broken { message: "what is saved about this file can't be read" }
+    }
+    let url = download_url(item, rel_path)
+    let opts = downloader.sites.DownloadOptions { headers: [], resume: true, allow_html: false }
+    downloader.sites.download(url, path, opts, on_progress)?
+}

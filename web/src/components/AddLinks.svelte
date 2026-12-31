@@ -49,13 +49,16 @@
 
 <div data-slot="stack">
   <DialogTitle>Add links</DialogTitle>
-  <DialogDescription>To files or folders on Mega, or to Filecrypt, one or many. You choose the files next.</DialogDescription>
+  <DialogDescription>
+    Links to Mega, Pixeldrain, Gofile, MediaFire, Archive.org, Dropbox, FuckingFast, 1fichier, Google Drive, Filecrypt
+    containers, or direct HTTP files — one or many. You choose the files next.
+  </DialogDescription>
 </div>
 <Textarea
   rows={4}
   aria-label="Links"
   aria-invalid={error ? "true" : undefined}
-  placeholder="https://mega.nz/folder/…"
+  placeholder="https://mega.nz/folder/… or https://example.com/file.zip"
   bind:value={text}
   {onkeydown}
 />
@@ -73,8 +76,8 @@
     onkeydown={onnamekeydown}
   />
   <small id="folder-help">
-    Optional. The files go in a folder called this: lowercase letters, numbers and dashes. Without it, the folder is
-    called like Mega's.
+    Optional. The files go in a folder called this: lowercase letters, numbers and dashes. Without it, the folder uses
+    the name from the site.
   </small>
 </div>
 {#if error}<p role="alert">{error}</p>{/if}

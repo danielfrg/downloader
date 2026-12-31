@@ -19,7 +19,10 @@
       return `${file.error}, again in ${duration(Math.max(0, file.retryAt - now) / 1000)}`;
     }
     if (file.status === "failed") return file.error;
-    if (file.speed > 0) return `${bytes(file.speed)}/s, ${duration((file.size - file.done) / file.speed)} left`;
+    if (file.speed > 0) {
+      if (file.size === 0 || file.done >= file.size) return `${bytes(file.speed)}/s`;
+      return `${bytes(file.speed)}/s, ${duration((file.size - file.done) / file.speed)} left`;
+    }
     return "";
   }
 
@@ -46,10 +49,10 @@
             <span class="name" title={file.folder ? `${file.folder}/${file.name}` : file.name}>{file.name}</span>
             {#if note(file)}<span class={["note", { error: file.status === "failed" }]}>{note(file)}</span>{/if}
           </TableCell>
-          <TableCell align="end" class="size">{bytes(file.size)}</TableCell>
+          <TableCell align="end" class="size">{file.size === 0 && file.status !== "finished" ? "—" : bytes(file.size)}</TableCell>
           <TableCell class="progress">
             {#if file.status === "downloading"}
-              <ProgressBar done={file.done} size={file.size} label={file.name} />
+              <ProgressBar done={file.done} size={file.size} label={file.name} active={file.status === "downloading"} />
             {/if}
           </TableCell>
           <TableCell class="status">

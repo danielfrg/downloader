@@ -16,6 +16,8 @@ pub struct Settings {
     dir: str,
     /// `DOWNLOADER_DATABASE`: the file that remembers what was added and downloaded.
     database: str,
+    /// `DOWNLOADER_GDRIVE_API_KEY`: optional Google Drive API v3 key for listing and downloading Drive links.
+    gdrive_api_key: Option<str>,
 }
 
 /// Something is set to a value that can't be used.
@@ -30,7 +32,15 @@ pub fn load() -> Settings needs { std.sys.Env } fails { Invalid } {
         vite: std.sys.Env.var("DOWNLOADER_VITE"),
         dir: std.sys.Env.var("DOWNLOADER_DIR") ?? "../data/downloads",
         database: std.sys.Env.var("DOWNLOADER_DATABASE") ?? "../data/downloader.db",
+        gdrive_api_key: load_optional_non_empty("DOWNLOADER_GDRIVE_API_KEY"),
     }
+}
+
+fn load_optional_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(name) else { return .None }
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed)
 }
 
 /// Only this computer unless it is set, because there is no login.

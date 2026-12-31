@@ -1,0 +1,9 @@
+namespace downloader.direct
+
+/// Downloads a direct HTTP/HTTPS file to `path` with resume support, returning the exact byte count written.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    let opts = downloader.sites.DownloadOptions { headers: [], resume: true, allow_html: false }
+    downloader.sites.download(source, path, opts, on_progress)?
+}

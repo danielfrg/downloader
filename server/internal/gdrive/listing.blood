@@ -1,0 +1,923 @@
+namespace downloader.gdrive
+
+/// Maximum subfolder recursion depth when listing nested Google Drive folders.
+const MAX_DEPTH: u64 = 64
+/// Upper bound on pagination pages fetched for a single folder via Drive v3.
+const MAX_PAGES: u64 = 1000
+/// Maximum redirects followed while inspecting a public download URL.
+const MAX_REDIRECT_HOPS: u64 = 10
+/// Maximum HTML body size buffered while inspecting virus-scan or error pages (2 MiB).
+const MAX_HTML_BYTES: u64 = 2_097_152
+/// Maximum JSON error body size buffered when inspecting Drive v3 media errors (64 KiB).
+const MAX_ERROR_BYTES: u64 = 65_536
+/// Default wait duration when Google Drive reports download quota exceeded (1 hour).
+const QUOTA_WAIT_SECONDS: u64 = 3600
+
+/// Resolved public download endpoint and metadata from `drive.usercontent.google.com/download`.
+struct PublicTarget {
+    url: str,
+    headers: Vec<downloader.sites.Header>,
+    name: str,
+    size: u64,
+    is_confirm: bool,
+}
+
+/// Lists a Google Drive file or folder link. Uses Drive v3 API when `Config.api_key()` is set,
+/// and falls back to public download / public folder HTML endpoints otherwise.
+pub fn list(link: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http, Config }
+    fails { downloader.sites.Error } {
+    let parsed = Link.parse(link) ?? fail .Broken { message: "this isn't a Google Drive link" }
+    if Config.api_key() is .Some(key) {
+        if parsed.is_folder {
+            return list_folder_api(parsed.id, key)?
+        }
+        return list_file_api(parsed.id, key)?
+    }
+    if parsed.is_folder {
+        return list_folder_public(parsed.id)?
+    }
+    list_file_public(parsed.id)?
+}
+
+// ---------------------------------------------------------------------------
+// Drive v3 API listing (requires DOWNLOADER_GDRIVE_API_KEY)
+// ---------------------------------------------------------------------------
+
+priv fn list_file_api(file_id: str, api_key: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let doc = api_get_file_meta(file_id, api_key)?
+    let mime = json_str(doc, "mimeType")
+    if mime == FOLDER_MIME {
+        let raw_title = json_str(doc, "name").trim().clone()
+        let title = if raw_title.is_empty() { file_id.clone() } else { raw_title }
+        return collect_folder_listing_api(file_id, title, api_key)?
+    }
+    if mime.starts_with(WORKSPACE_MIME_PREFIX) {
+        fail .Broken { message: "Google Workspace documents cannot be downloaded directly" }
+    }
+    let raw_fid = json_str(doc, "id")
+    let fid = if is_id(raw_fid) { raw_fid } else { file_id.clone() }
+    let raw_name = json_str(doc, "name").trim().clone()
+    let name = if raw_name.is_empty() { fid.clone() } else { raw_name }
+    let size = json_u64(doc, "size")
+    let file = downloader.sites.RemoteFile {
+        id: fid.clone(),
+        name: name.clone(),
+        folder: "",
+        size,
+        source: fid,
+    }
+    downloader.sites.Listing { name, files: [file] }
+}
+
+priv fn list_folder_api(folder_id: str, api_key: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let doc = api_get_file_meta(folder_id, api_key)?
+    let raw_title = json_str(doc, "name").trim().clone()
+    let title = if raw_title.is_empty() { folder_id.clone() } else { raw_title }
+    collect_folder_listing_api(folder_id, title, api_key)?
+}
+
+priv fn collect_folder_listing_api(folder_id: str, title: str, api_key: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let root_folder = sanitize_folder(title)
+    let files: Vec<downloader.sites.RemoteFile> = []
+    let visited: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    visited.insert(folder_id.clone(), true)
+    collect_folder_api(folder_id, root_folder, api_key, 0u64, mut visited, mut files)?
+    downloader.sites.Listing { name: title.clone(), files }
+}
+
+priv fn collect_folder_api(
+    folder_id: str,
+    folder_path: str,
+    api_key: str,
+    depth: u64,
+    mut visited: std.BTreeMap<str, bool>,
+    mut files: Vec<downloader.sites.RemoteFile>,
+) needs { downloader.sites.Http } fails { downloader.sites.Error } {
+    let subfolders: Vec<(str, str)> = []
+    let q = downloader.sites.percent_encode("'$folder_id' in parents and trashed = false")
+    let fields = downloader.sites.percent_encode("nextPageToken,files(id,name,size,mimeType)")
+    let key_enc = downloader.sites.percent_encode(api_key)
+
+    let page_token: Option<str> = .None
+    let page = 0u64
+    while page < MAX_PAGES {
+        let base_url = "$DRIVE_API/files?q=$q&fields=$fields&pageSize=1000&includeItemsFromAllDrives=true&supportsAllDrives=true&key=$key_enc"
+        let url = if page_token is .Some(tok) {
+            "$base_url&pageToken=${downloader.sites.percent_encode(tok)}"
+        } else {
+            base_url
+        }
+        let doc = api_get_json(url)?
+        let items = json_list(doc, "files")
+        for i in 0..items.len() {
+            let item = items[i]
+            let item_id = json_str(item, "id")
+            if !is_id(item_id) { continue }
+            let item_name = json_str(item, "name").trim().clone()
+            if item_name.is_empty() { continue }
+            let mime = json_str(item, "mimeType")
+            if mime == FOLDER_MIME {
+                if depth < MAX_DEPTH && visited.get_cloned(item_id) is .None {
+                    visited.insert(item_id.clone(), true)
+                    let seg = sanitize_folder(item_name)
+                    let sub_path = if folder_path.is_empty() { seg } else { "$folder_path/$seg" }
+                    subfolders.push((item_id, sub_path))
+                }
+                continue
+            }
+            if mime.starts_with(WORKSPACE_MIME_PREFIX) { continue }
+            let fsize = json_u64(item, "size")
+            files.push(downloader.sites.RemoteFile {
+                id: item_id.clone(),
+                name: item_name,
+                folder: folder_path.clone(),
+                size: fsize,
+                source: item_id,
+            })
+        }
+
+        let next_tok = json_str(doc, "nextPageToken").trim().clone()
+        if next_tok.is_empty() { break }
+        page_token = .Some(next_tok)
+        page += 1
+    }
+
+    for sub in subfolders {
+        collect_folder_api(sub.0, sub.1, api_key, depth + 1, mut visited, mut files)?
+    }
+}
+
+priv fn api_get_file_meta(file_id: str, api_key: str) -> std.json.Value
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let fields = downloader.sites.percent_encode("id,name,size,mimeType,trashed")
+    let key_enc = downloader.sites.percent_encode(api_key)
+    let url = "$DRIVE_API/files/$file_id?fields=$fields&supportsAllDrives=true&key=$key_enc"
+    let doc = api_get_json(url)?
+    if json_bool(doc, "trashed") is .Some(true) {
+        fail .Broken { message: "this Google Drive item is in the trash" }
+    }
+    doc
+}
+
+priv fn api_get_json(url: str) -> std.json.Value
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let req = downloader.sites.Request { method: .Get, url: url.clone() }
+    let (_, resp) = downloader.sites.request_follow(req)?
+    if (try std.json.Value.parse_bytes(resp.body)) is .Ok(doc) {
+        if (try doc.get("error")) is .Ok(err_obj) {
+            fail map_drive_api_error(err_obj, resp.status, resp.headers)
+        }
+        if resp.status != 200 {
+            fail downloader.sites.status_error(resp.status, resp.headers)
+        }
+        return doc
+    }
+    if resp.status != 200 {
+        fail map_http_status(resp.status, resp.headers)
+    }
+    fail .Failed { message: "Google Drive sent something that isn't JSON" }
+}
+
+fn map_drive_api_error(
+    err_obj: std.json.Value,
+    status: u16,
+    headers: [downloader.sites.Header],
+) -> downloader.sites.Error {
+    let reason = first_error_reason(err_obj)
+    let lower_reason = std.text.ascii_lower_str(reason)
+    let msg_lower = std.text.ascii_lower_str(json_str(err_obj, "message"))
+
+    if lower_reason == "downloadquotaexceeded" || lower_reason == "quotaexceeded"
+        || msg_lower.contains("download quota") {
+        return .Wait { message: "Google Drive download quota exceeded", seconds: QUOTA_WAIT_SECONDS }
+    }
+    if lower_reason == "ratelimitexceeded" || lower_reason == "userratelimitexceeded" || status == 429 {
+        return downloader.sites.status_error(429, headers)
+    }
+    if lower_reason == "notfound" || status == 404 || status == 410 {
+        return .Broken { message: "it isn't on Google Drive anymore" }
+    }
+    if lower_reason == "forbidden" || lower_reason == "insufficientfilepermissions"
+        || lower_reason == "cannotdownloadfile" || status == 403 {
+        return .Broken { message: "Google Drive denied access to this item" }
+    }
+    if status == 400 || status == 401 {
+        return .Broken { message: "Google Drive rejected the API key or request" }
+    }
+    downloader.sites.status_error(status, headers)
+}
+
+priv fn first_error_reason(err_obj: std.json.Value) -> str {
+    let errs = json_list(err_obj, "errors")
+    if !errs.is_empty() {
+        let r = json_str(errs[0], "reason")
+        if !r.is_empty() { return r }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Public file inspection (no API key)
+// ---------------------------------------------------------------------------
+
+priv fn list_file_public(file_id: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let target = resolve_public_file(file_id)?
+    let name = target.name.clone()
+    let size = target.size
+
+    if target.is_confirm {
+        let confirmed = inspect_download_url(target.url, target.headers, file_id, false)?
+        if !confirmed.name.is_empty() { name = confirmed.name }
+        if confirmed.size > 0 { size = confirmed.size }
+    }
+
+    if name.is_empty() { name = file_id.clone() }
+    let file = downloader.sites.RemoteFile {
+        id: file_id.clone(),
+        name: name.clone(),
+        folder: "",
+        size,
+        source: file_id.clone(),
+    }
+    downloader.sites.Listing { name, files: [file] }
+}
+
+/// Resolves a public Google Drive file ID via `drive.usercontent.google.com/download`, handling
+/// both direct attachment responses and HTML virus-scan confirmation forms (`confirm`/`uuid`).
+fn resolve_public_file(file_id: str) -> PublicTarget
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let url = "$USERCONTENT_DOWNLOAD?id=$file_id&export=download"
+    inspect_download_url(url, [], file_id, true)?
+}
+
+priv fn inspect_download_url(
+    start_url: str,
+    start_headers: Vec<downloader.sites.Header>,
+    file_id: str,
+    allow_confirm: bool,
+) -> PublicTarget
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let current_url = start_url.clone()
+    let current_parsed = check_url_allowed(current_url)?
+    let current_headers = start_headers.clone()
+    let hops = 0u64
+
+    loop {
+        let got_status: u16 = 0
+        let got_headers: Vec<downloader.sites.Header> = []
+        let is_redirect = false
+        let read_body = false
+        let html_buf: Vec<u8> = []
+
+        let req = downloader.sites.Request {
+            method: .Get,
+            url: current_url.clone(),
+            headers: current_headers.clone(),
+        }
+        downloader.sites.Http.stream(
+            req,
+            { status, resp_headers =>
+                got_status = status
+                got_headers = [h.clone() for h in resp_headers]
+
+                if is_redirect_status(status) && downloader.sites.header(resp_headers, "location") is .Some(_) {
+                    is_redirect = true
+                    return false
+                }
+
+                let is_html = if downloader.sites.header(resp_headers, "content-type") is .Some(ct) {
+                    downloader.sites.is_html_content_type(ct)
+                } else {
+                    false
+                }
+                let is_attachment = downloader.sites.is_attachment_disposition(resp_headers)
+
+                if (status == 200 || status == 206) && (is_attachment || !is_html) {
+                    // Direct file payload: headers are enough, abort before downloading body.
+                    return false
+                }
+
+                if status == 200 || status == 403 || status == 429 {
+                    read_body = true
+                    return true
+                }
+                false
+            },
+            { chunk =>
+                for b in chunk {
+                    if html_buf.len() >= MAX_HTML_BYTES { return false }
+                    html_buf.push(b)
+                }
+                true
+            },
+        )?
+
+        if is_redirect {
+            let loc = downloader.sites.header(got_headers, "location")
+                ?? fail .Broken { message: "invalid redirect location" }
+            if hops >= MAX_REDIRECT_HOPS {
+                fail .Failed { message: "too many redirects" }
+            }
+            let next_url = downloader.sites.resolve_url(current_url, loc)
+                ?? fail .Broken { message: "invalid redirect location" }
+            let next_parsed = check_url_allowed(next_url)?
+            if !same_origin(current_parsed, next_parsed) {
+                current_headers = strip_sensitive_headers(move current_headers)
+            }
+            current_url = next_url
+            current_parsed = next_parsed
+            hops += 1
+            continue
+        }
+
+        if is_login_url(current_url) {
+            fail .Broken { message: "this Google Drive file requires sign-in or access permission" }
+        }
+
+        if !read_body {
+            if got_status == 200 || got_status == 206 {
+                let name = filename_from_headers(got_headers, current_url)
+                let size = size_from_headers(got_status, got_headers)
+                return PublicTarget {
+                    url: current_url,
+                    headers: current_headers,
+                    name,
+                    size,
+                    is_confirm: false,
+                }
+            }
+            fail map_http_status(got_status, got_headers)
+        }
+
+        let html = bytes_to_str(html_buf)
+        if is_quota_exceeded_html(html) {
+            fail .Wait { message: "Google Drive download quota exceeded", seconds: QUOTA_WAIT_SECONDS }
+        }
+        if allow_confirm {
+            if parse_confirm_form(html, current_url, got_headers, file_id)? is .Some(target) {
+                return target
+            }
+        }
+        if is_access_denied_html(html) {
+            fail .Broken { message: "this Google Drive file requires sign-in or access permission" }
+        }
+        if is_not_found_html(html) {
+            fail .Broken { message: "it isn't on Google Drive anymore" }
+        }
+
+        if got_status != 200 {
+            fail map_http_status(got_status, got_headers)
+        }
+        fail .Broken { message: "this Google Drive file cannot be downloaded without sign-in" }
+    }
+}
+
+priv fn parse_confirm_form(
+    html: str,
+    page_url: str,
+    resp_headers: [downloader.sites.Header],
+    file_id: str,
+) -> Option<PublicTarget> fails { downloader.sites.Error } {
+    let lower = std.text.ascii_lower_str(html)
+    let marker = pick_confirm_form_marker(html, lower) ?? return .None
+    let inputs = downloader.sites.parse_form_inputs(html, marker)
+    if inputs.is_empty() { return .None }
+
+    let has_confirm_field = for pair in inputs {
+        let k = std.text.ascii_lower_str(pair.0)
+        if k == "confirm" || k == "uuid" { break true }
+    } else { false }
+    if !has_confirm_field { return .None }
+
+    let action_raw = extract_form_action(html, lower, marker)
+    let action_url = if action_raw.is_empty() {
+        USERCONTENT_DOWNLOAD.clone()
+    } else {
+        downloader.sites.resolve_url(page_url, action_raw)
+            ?? fail .Broken { message: "invalid Google Drive download form URL" }
+    }
+    let _ = check_url_allowed(action_url)?
+
+    let query = downloader.sites.encode_form(inputs)
+    let sep = if action_url.contains("?") { "&" } else { "?" }
+    let confirm_url = "$action_url$sep$query"
+    let _ = check_url_allowed(confirm_url)?
+
+    let headers: Vec<downloader.sites.Header> = []
+    let cookie = collect_cookies(resp_headers)
+    if !cookie.is_empty() {
+        headers.push(downloader.sites.Header { name: "Cookie", value: cookie })
+    }
+
+    let name = extract_confirm_filename(html) ?? file_id.clone()
+    let size = extract_confirm_size(html)
+    .Some(PublicTarget { url: confirm_url, headers, name, size, is_confirm: true })
+}
+
+priv fn pick_confirm_form_marker(html: str, lower: str) -> Option<str> {
+    if !lower.contains("<form") { return .None }
+    for marker in ["download-form", "uuid", "confirm"] {
+        if find_form_open_tag(html, lower, marker) is .Some(_) {
+            return .Some(marker.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_form_open_tag(html: str, lower: str, marker: str) -> Option<str> {
+    let pos = 0u64
+    let len = html.len()
+    while pos < len {
+        let f_start = lower.find_from("<form", pos) ?? break
+        let after = f_start + 5
+        if after < len {
+            let b = lower.byte(after)
+            if !is_ascii_ws(b) && b != '>' && b != '/' {
+                pos = after
+                continue
+            }
+        }
+        let tag_end = find_tag_end(html, after, len)
+        let f_end = lower.find_from("</form", after) ?? len
+        if marker.is_empty() || html[f_start..f_end].contains(marker) {
+            return .Some(html[f_start..tag_end].clone())
+        }
+        pos = f_end
+    }
+    .None
+}
+
+priv fn extract_form_action(html: str, lower: str, marker: str) -> str {
+    let tag = find_form_open_tag(html, lower, marker) ?? return ""
+    let raw = extract_attr(tag, "action") ?? return ""
+    downloader.sites.html_unescape(raw).trim().clone()
+}
+
+priv fn extract_confirm_filename(html: str) -> Option<str> {
+    let span = downloader.sites.between(html, "uc-name-size", "</span>") ?? return .None
+    let a_start = span.find("<a") ?? return .None
+    let gt = span.find_from(">", a_start) ?? return .None
+    let a_end = span.find_from("</a>", gt + 1) ?? return .None
+    let name = downloader.sites.html_unescape(span[gt + 1..a_end].clone()).trim().clone()
+    if name.is_empty() { return .None }
+    .Some(name)
+}
+
+priv fn extract_confirm_size(html: str) -> u64 {
+    let span = downloader.sites.between(html, "uc-name-size", "</span>") ?? return 0u64
+    let a_end = span.find("</a>") ?? return 0u64
+    let tail: view str = span[a_end + 4..span.len()]
+    let paren = downloader.sites.between(tail, "(", ")") ?? return 0u64
+    downloader.sites.parse_human_size(downloader.sites.html_unescape(paren))
+}
+
+priv fn collect_cookies(headers: [downloader.sites.Header]) -> str {
+    let parts: Vec<str> = []
+    for h in headers {
+        if std.text.ascii_lower_str(h.name) != "set-cookie" { continue }
+        let pair = if (try h.value.find(";")) is .Ok(semi) {
+            h.value[0..semi].trim().clone()
+        } else {
+            h.value.trim().clone()
+        }
+        if pair.is_empty() || !pair.contains("=") { continue }
+        parts.push(pair)
+    }
+    std.text.join(parts, "; ")
+}
+
+// ---------------------------------------------------------------------------
+// Public folder HTML listing (no API key)
+// ---------------------------------------------------------------------------
+
+priv fn list_folder_public(folder_id: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let url = "$DRIVE_BASE/drive/folders/$folder_id"
+    let req = downloader.sites.Request { method: .Get, url }
+    let (final_url, resp) = downloader.sites.request_follow(req)?
+
+    if is_login_url(final_url) {
+        fail .Broken {
+            message: "this Google Drive folder requires sign-in; set DOWNLOADER_GDRIVE_API_KEY or make the folder public",
+        }
+    }
+    if resp.status == 404 || resp.status == 410 {
+        fail .Broken { message: "this Google Drive folder was not found" }
+    }
+    if resp.status == 401 || resp.status == 403 {
+        fail .Broken {
+            message: "Google Drive denied access to this folder; set DOWNLOADER_GDRIVE_API_KEY to use the Drive API",
+        }
+    }
+    if resp.status != 200 {
+        fail downloader.sites.status_error(resp.status, resp.headers)
+    }
+
+    let html = bytes_to_str(resp.body)
+    let title = extract_folder_title(html, folder_id)
+    let root_folder = sanitize_folder(title)
+    let entries = parse_public_folder_entries(html, folder_id)
+    if entries.is_empty() {
+        if is_access_denied_html(html) {
+            fail .Broken {
+                message: "this Google Drive folder requires sign-in or access permission; set DOWNLOADER_GDRIVE_API_KEY to use the Drive API",
+            }
+        }
+        fail .Broken {
+            message: "couldn't read files from this Google Drive folder without an API key; set DOWNLOADER_GDRIVE_API_KEY",
+        }
+    }
+
+    let files: Vec<downloader.sites.RemoteFile> = []
+    for entry in entries {
+        files.push(downloader.sites.RemoteFile {
+            id: entry.0.clone(),
+            name: entry.1.clone(),
+            folder: root_folder.clone(),
+            size: 0u64,
+            source: entry.0.clone(),
+        })
+    }
+    downloader.sites.Listing { name: title, files }
+}
+
+priv fn extract_folder_title(html: str, fallback: str) -> str {
+    if downloader.sites.between(html, "<meta property=\"og:title\" content=\"", "\"") is .Some(raw) {
+        let cleaned = strip_drive_title_suffix(downloader.sites.html_unescape(raw).trim().clone())
+        if !cleaned.is_empty() { return cleaned }
+    }
+    if downloader.sites.between(html, "class=\"flip-folder-title\">", "</div>") is .Some(raw) {
+        let cleaned = strip_drive_title_suffix(downloader.sites.html_unescape(raw).trim().clone())
+        if !cleaned.is_empty() { return cleaned }
+    }
+    if downloader.sites.between(html, "<title>", "</title>") is .Some(raw) {
+        let cleaned = strip_drive_title_suffix(downloader.sites.html_unescape(raw).trim().clone())
+        if !cleaned.is_empty() { return cleaned }
+    }
+    fallback.clone()
+}
+
+priv fn strip_drive_title_suffix(title: str) -> str {
+    let lower = std.text.ascii_lower_str(title)
+    if lower == "google drive" { return "" }
+    if lower.ends_with(" - google drive") && title.len() > 15 {
+        return title[0..title.len() - 15].trim().clone()
+    }
+    title.clone()
+}
+
+/// Parses `(file_id, file_name)` pairs from public Google Drive folder HTML, supporting both
+/// `flip-entry` / `file/d/<ID>` anchor markup and SSR `data-id="<ID>"` blocks.
+priv fn parse_public_folder_entries(html: str, folder_id: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    seen.insert(folder_id.clone(), true)
+
+    parse_file_anchors(html, mut seen, mut out)
+    parse_data_id_entries(html, mut seen, mut out)
+    out
+}
+
+priv fn parse_file_anchors(
+    html: str,
+    mut seen: std.BTreeMap<str, bool>,
+    mut out: Vec<(str, str)>,
+) {
+    let lower = std.text.ascii_lower_str(html)
+    let len = html.len()
+    let pos = 0u64
+    while pos < len {
+        let a_start = lower.find_from("<a", pos) ?? break
+        let after = a_start + 2
+        if after >= len { break }
+        if !is_ascii_ws(lower.byte(after)) {
+            pos = after
+            continue
+        }
+        let tag_end = find_tag_end(html, after, len)
+        if tag_end >= len { break }
+        let a_close = lower.find_from("</a>", tag_end + 1) ?? len
+
+        let open_tag = html[a_start..tag_end].clone()
+        if extract_attr(open_tag, "href") is .Some(raw_href) {
+            let href = downloader.sites.html_unescape(raw_href).trim().clone()
+            if Link.parse(href) is .Some(parsed) && !parsed.is_folder {
+                if seen.get_cloned(parsed.id) is .None {
+                    let inner = html[tag_end + 1..a_close].clone()
+                    let name = extract_anchor_name(inner, open_tag, parsed.id)
+                    seen.insert(parsed.id.clone(), true)
+                    out.push((parsed.id, name))
+                }
+            }
+        }
+        pos = if a_close < len { a_close + 4 } else { len }
+    }
+}
+
+priv fn extract_anchor_name(inner: str, open_tag: str, fallback: str) -> str {
+    if downloader.sites.between(inner, "flip-entry-title\">", "</div>") is .Some(raw) {
+        let cleaned = downloader.sites.html_unescape(strip_html_tags(raw)).trim().clone()
+        if !cleaned.is_empty() { return cleaned }
+    }
+    let text = downloader.sites.html_unescape(strip_html_tags(inner)).trim().clone()
+    if !text.is_empty() { return text }
+    if extract_attr(open_tag, "title") is .Some(t) {
+        let cleaned = downloader.sites.html_unescape(t).trim().clone()
+        if !cleaned.is_empty() { return cleaned }
+    }
+    fallback.clone()
+}
+
+priv fn parse_data_id_entries(
+    html: str,
+    mut seen: std.BTreeMap<str, bool>,
+    mut out: Vec<(str, str)>,
+) {
+    let lower = std.text.ascii_lower_str(html)
+    let len = html.len()
+    let pos = 0u64
+    while pos < len {
+        let found = lower.find_from("data-id=", pos) ?? break
+        let tag_start = find_tag_start(html, found)
+        let tag_end = find_tag_end(html, found, len)
+        let tag = html[tag_start..tag_end].clone()
+        let tag_lower = std.text.ascii_lower_str(tag)
+
+        if extract_attr(tag, "data-id") is .Some(raw_id) {
+            let fid = downloader.sites.html_unescape(raw_id).trim().clone()
+            let is_sub_folder = tag_lower.contains("data-target=\"folder\"")
+                || tag_lower.contains("data-target='folder'")
+                || tag_lower.contains(FOLDER_MIME)
+            if is_id(fid) && !is_sub_folder && seen.get_cloned(fid) is .None {
+                let name = extract_data_id_name(tag, html, tag_end)
+                if !name.is_empty() {
+                    seen.insert(fid.clone(), true)
+                    out.push((fid, name))
+                }
+            }
+        }
+        pos = if tag_end < len { tag_end + 1 } else { len }
+    }
+}
+
+priv fn extract_data_id_name(tag: str, html: str, tag_end: u64) -> str {
+    for attr in ["data-tooltip", "aria-label", "title"] {
+        if extract_attr(tag, attr) is .Some(raw) {
+            let cleaned = downloader.sites.html_unescape(raw).trim().clone()
+            if !cleaned.is_empty() { return cleaned }
+        }
+    }
+    let slice_end = std.text.floor_char_boundary(html, std.num.min(html.len(), tag_end + 512))
+    let after: view str = html[tag_end..slice_end]
+    if downloader.sites.between(after, "class=\"Q5txwe\">", "</div>") is .Some(raw) {
+        let cleaned = downloader.sites.html_unescape(strip_html_tags(raw)).trim().clone()
+        if !cleaned.is_empty() { return cleaned }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn filename_from_headers(headers: [downloader.sites.Header], final_url: str) -> str {
+    if downloader.sites.header(headers, "content-disposition") is .Some(cd) {
+        if downloader.sites.content_disposition_filename(cd) is .Some(name) && !name.is_empty() {
+            return name
+        }
+    }
+    let from_url = downloader.sites.url_filename(final_url)
+    if !from_url.is_empty() && from_url != "download" && from_url != "uc" {
+        return from_url
+    }
+    ""
+}
+
+priv fn size_from_headers(status: u16, headers: [downloader.sites.Header]) -> u64 {
+    if status == 206 {
+        if downloader.sites.header(headers, "content-range") is .Some(cr) {
+            return downloader.sites.parse_content_range_total(cr) ?? 0u64
+        }
+        return 0u64
+    }
+    if downloader.sites.header(headers, "content-length") is .Some(cl) {
+        return std.num.parse_u64(cl.trim()) ?? 0u64
+    }
+    0u64
+}
+
+fn map_http_status(status: u16, headers: [downloader.sites.Header]) -> downloader.sites.Error {
+    if status == 401 || status == 403 {
+        return .Broken { message: "Google Drive denied access to this item" }
+    }
+    downloader.sites.status_error(status, headers)
+}
+
+priv fn is_login_url(url: str) -> bool {
+    if downloader.sites.parse_url(url) is .Some(parsed) {
+        if parsed.host == "accounts.google.com" || parsed.host.ends_with(".accounts.google.com") {
+            return true
+        }
+        let lower_path = std.text.ascii_lower_str(parsed.path)
+        if lower_path.contains("/servicelogin") || lower_path.contains("/v3/signin") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_quota_exceeded_html(html: str) -> bool {
+    let lower = std.text.ascii_lower_str(html)
+    lower.contains("quota exceeded")
+        || lower.contains("too many users have viewed or downloaded this file recently")
+        || lower.contains("download quota for this file has been exceeded")
+        || lower.contains("sorry, you can't view or download this file at this time")
+        || lower.contains("sorry, you can&#39;t view or download this file at this time")
+}
+
+priv fn is_access_denied_html(html: str) -> bool {
+    let lower = std.text.ascii_lower_str(html)
+    lower.contains("you need access")
+        || lower.contains("request access")
+        || lower.contains("sign in to continue to google drive")
+}
+
+priv fn is_not_found_html(html: str) -> bool {
+    let lower = std.text.ascii_lower_str(html)
+    lower.contains("sorry, the file you have requested does not exist")
+        || lower.contains("error 404 (not found)")
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn check_url_allowed(url: str) -> downloader.sites.ParsedUrl fails { downloader.sites.Error } {
+    let parsed = downloader.sites.parse_url(url) ?? fail .Broken { message: "invalid link" }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail .Broken { message: "unsupported link scheme" }
+    }
+    if !downloader.sites.is_allowed_host(parsed.host) {
+        fail .Broken { message: "blocked host" }
+    }
+    parsed
+}
+
+priv fn effective_port(u: downloader.sites.ParsedUrl) -> u16 {
+    u.port ?? (if u.scheme == "https" { 443u16 } else { 80u16 })
+}
+
+priv fn same_origin(a: downloader.sites.ParsedUrl, b: downloader.sites.ParsedUrl) -> bool {
+    a.scheme == b.scheme && a.host == b.host && effective_port(a) == effective_port(b)
+}
+
+priv fn strip_sensitive_headers(move headers: Vec<downloader.sites.Header>) -> Vec<downloader.sites.Header> {
+    let out: Vec<downloader.sites.Header> = []
+    for h in move headers {
+        let lower = std.text.ascii_lower_str(h.name)
+        if lower == "authorization" || lower == "cookie" { continue }
+        out.push(move h)
+    }
+    out
+}
+
+priv fn bytes_to_str(bytes: [u8]) -> str {
+    let b = std.text.Builder.with_capacity(bytes.len())
+    b.push_utf8_lossy(bytes)
+    b.finish()
+}
+
+priv fn find_tag_start(html: str, pos: u64) -> u64 {
+    let i = pos
+    while i > 0 {
+        i -= 1
+        if html.byte(i) == '<' { return i }
+    }
+    0u64
+}
+
+priv fn find_tag_end(html: str, start: u64, limit: u64) -> u64 {
+    let i = start
+    let quote: u8 = 0u8
+    while i < limit {
+        let b = html.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else {
+            if b == '"' || b == '\'' {
+                quote = b
+            } else if b == '>' {
+                return i
+            }
+        }
+        i += 1
+    }
+    limit
+}
+
+priv fn extract_attr(tag: str, attr_name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(tag)
+    let len = tag.len()
+    let pos = 0u64
+    while pos < len {
+        let found = lower.find_from(attr_name, pos) ?? return .None
+        if found > 0 {
+            let prev = lower.byte(found - 1)
+            if !is_ascii_ws(prev) {
+                pos = found + attr_name.len()
+                continue
+            }
+        }
+        let i = found + attr_name.len()
+        while i < len && is_ascii_ws(tag.byte(i)) { i += 1 }
+        if i >= len || tag.byte(i) != '=' {
+            pos = i
+            continue
+        }
+        i += 1
+        while i < len && is_ascii_ws(tag.byte(i)) { i += 1 }
+        if i >= len { return .None }
+        let b = tag.byte(i)
+        if b == '"' || b == '\'' {
+            let start = i + 1
+            let end = start
+            while end < len && tag.byte(end) != b { end += 1 }
+            return .Some(tag[start..end].clone())
+        }
+        let start = i
+        while i < len && !is_ascii_ws(tag.byte(i)) && tag.byte(i) != '>' { i += 1 }
+        return .Some(tag[start..i].clone())
+    }
+    .None
+}
+
+priv fn strip_html_tags(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let in_tag = false
+    for c in s.chars() {
+        if c == '<' {
+            in_tag = true
+        } else if c == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_char(c)
+        }
+    }
+    out.finish()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn json_list(doc: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = doc.get(key) ?? return out
+    if found is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn json_str(doc: std.json.Value, key: str) -> str {
+    if (try doc.get(key)) is .Ok(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn json_u64(doc: std.json.Value, key: str) -> u64 {
+    let v = doc.get(key) ?? return 0u64
+    if v.as_u64() is .Some(n) { return n }
+    let s = v.as_str() ?? return 0u64
+    std.num.parse_u64(s.trim()) ?? 0u64
+}
+
+priv fn json_bool(doc: std.json.Value, key: str) -> Option<bool> {
+    if (try doc.get(key)) is .Ok(v) { v.as_bool() } else { .None }
+}
+
+priv fn sanitize_folder(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len())
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c < ' ' || c == '\u{7f}' {
+            out.push_str("_")
+        } else {
+            out.push_char(c)
+        }
+    }
+    let clean = out.finish().trim().clone()
+    if clean.is_empty() || clean == "." || clean == ".." { return "_" }
+    clean
+}

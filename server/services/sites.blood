@@ -1,10 +1,19 @@
 namespace downloader.services
 
 const MEGA: str = "mega"
+const PIXELDRAIN: str = "pixeldrain"
+const GOFILE: str = "gofile"
+const ARCHIVE: str = "archive"
+const DROPBOX: str = "dropbox"
+const FUCKINGFAST: str = "fuckingfast"
+const MEDIAFIRE: str = "mediafire"
+const ONEFICHIER: str = "1fichier"
+const GDRIVE: str = "gdrive"
 const FILECRYPT: str = "filecrypt"
+const HTTP: str = "http"
 
-/// The sites we know. Hosts have files to download: Mega. Containers only have links to other sites, on a page
-/// that a person has to open: Filecrypt.
+/// The sites we know. Hosts have files to download: Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire, 1fichier, Google Drive, and plain HTTP links as fallback.
+/// Containers only have links to other sites, on a page that a person has to open: Filecrypt.
 pub service Sites {
     /// The link the way we write it, or `.None` when no site has links like it. The same thing always
     /// gives the same link.
@@ -13,30 +22,139 @@ pub service Sites {
     fn site(link: str) -> str
     /// Whether a clean link is to a container, which can't be listed.
     fn is_container(link: str) -> bool
+    /// Whether a clean link belongs to a named host (as opposed to a container or generic direct link).
+    fn is_named_host(link: str) -> bool
+    /// Sites restricted to one active file at a time, with site-wide `.Wait` cooldown propagation.
+    fn serial_sites() -> Vec<str>
     fn list(link: str) -> downloader.sites.Listing fails { downloader.sites.Error }
-    /// Downloads a file of `site` to `path`, going on where an earlier try stopped, and tells
-    /// `Progress` about it.
-    fn fetch(site: str, source: str, path: str, file: i64) fails { downloader.sites.Error }
+    /// Downloads a file of `site` to `path`, going on where an earlier try stopped, tells
+    /// `Progress` about it, and returns the exact downloaded file size in bytes.
+    fn fetch(site: str, source: str, path: str, file: i64) -> u64 fails { downloader.sites.Error }
 }
 
 pub layer Sites.Live: Sites
-    needs { downloader.mega.Api, Progress, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    needs { downloader.mega.Api, downloader.gdrive.Config, downloader.sites.Http, Progress, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     fn clean(link: str) -> Option<str> {
-        if downloader.mega.clean(link) is .Some(clean) { return .Some(clean.clone()) }
-        downloader.filecrypt.clean(link)
+        match downloader.mega.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.pixeldrain.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.gofile.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.archive.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.dropbox.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.fuckingfast.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.mediafire.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.onefichier.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.gdrive.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        match downloader.filecrypt.match_link(link) {
+            .Matched { link: clean_link } => return .Some(clean_link.clone()),
+            .Invalid => return .None,
+            .Other => {}
+        }
+        downloader.direct.clean(link)
     }
     fn site(link: str) -> str { site_of(link) }
     fn is_container(link: str) -> bool { site_of(link) == FILECRYPT }
-    fn list(link: str) -> downloader.sites.Listing fails { downloader.sites.Error } {
-        if site_of(link) != MEGA { fail no_files() }
-        downloader.mega.list(link)?
+    fn is_named_host(link: str) -> bool {
+        let which = site_of(link)
+        which == MEGA || which == PIXELDRAIN || which == GOFILE || which == ARCHIVE || which == DROPBOX || which == FUCKINGFAST || which == MEDIAFIRE || which == ONEFICHIER || which == GDRIVE
     }
-    fn fetch(site: str, source: str, path: str, file: i64) fails { downloader.sites.Error } {
-        if site != MEGA { fail no_files() }
-        downloader.mega.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+    fn serial_sites() -> Vec<str> { [ONEFICHIER] }
+    fn list(link: str) -> downloader.sites.Listing fails { downloader.sites.Error } {
+        let which = site_of(link)
+        if which == MEGA { return downloader.mega.list(link)? }
+        if which == PIXELDRAIN { return downloader.pixeldrain.list(link)? }
+        if which == GOFILE { return downloader.gofile.list(link)? }
+        if which == ARCHIVE { return downloader.archive.list(link)? }
+        if which == DROPBOX { return downloader.dropbox.list(link)? }
+        if which == FUCKINGFAST { return downloader.fuckingfast.list(link)? }
+        if which == MEDIAFIRE { return downloader.mediafire.list(link)? }
+        if which == ONEFICHIER { return downloader.onefichier.list(link)? }
+        if which == GDRIVE { return downloader.gdrive.list(link)? }
+        if which == HTTP { return downloader.direct.list(link)? }
+        fail no_files()
+    }
+    fn fetch(site: str, source: str, path: str, file: i64) -> u64 fails { downloader.sites.Error } {
+        if site == MEGA {
+            return downloader.mega.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == PIXELDRAIN {
+            return downloader.pixeldrain.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == GOFILE {
+            return downloader.gofile.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == ARCHIVE {
+            return downloader.archive.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == DROPBOX {
+            return downloader.dropbox.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == FUCKINGFAST {
+            return downloader.fuckingfast.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == MEDIAFIRE {
+            return downloader.mediafire.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == ONEFICHIER {
+            return downloader.onefichier.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == GDRIVE {
+            return downloader.gdrive.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        if site == HTTP {
+            return downloader.direct.fetch(source, path, { done => Progress.report(file, done) && !std.tasks.scope_cancelled() })?
+        }
+        fail no_files()
     }
 }
 
-fn site_of(link: str) -> str { if downloader.filecrypt.clean(link) is .Some(_) { FILECRYPT } else { MEGA } }
+fn site_of(link: str) -> str {
+    if downloader.mega.clean(link) is .Some(_) { return MEGA }
+    if downloader.pixeldrain.clean(link) is .Some(_) { return PIXELDRAIN }
+    if downloader.gofile.clean(link) is .Some(_) { return GOFILE }
+    if downloader.archive.clean(link) is .Some(_) { return ARCHIVE }
+    if downloader.dropbox.clean(link) is .Some(_) { return DROPBOX }
+    if downloader.fuckingfast.clean(link) is .Some(_) { return FUCKINGFAST }
+    if downloader.mediafire.clean(link) is .Some(_) { return MEDIAFIRE }
+    if downloader.onefichier.clean(link) is .Some(_) { return ONEFICHIER }
+    if downloader.gdrive.clean(link) is .Some(_) { return GDRIVE }
+    if downloader.filecrypt.clean(link) is .Some(_) { return FILECRYPT }
+    HTTP
+}
 
 fn no_files() -> downloader.sites.Error { .Broken { message: "nothing can be downloaded from this site" } }

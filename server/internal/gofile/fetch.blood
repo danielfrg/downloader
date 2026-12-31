@@ -1,0 +1,50 @@
+namespace downloader.gofile
+
+priv enum FoundLink {
+    Url { link: str },
+    Empty,
+    Missing,
+}
+
+/// Resolves a fresh guest token and download URL from `source` (`{ folder_id, file_id }`), then
+/// streams the file to `path` with `Cookie: accountToken=<token>` and `Range` resume support.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    let src = std.json.decode<Source>(source) ?? fail .Broken { message: "what is saved about this file can't be read" }
+    if !is_id(src.folder_id) || !is_id(src.file_id) {
+        fail .Broken { message: "what is saved about this file can't be read" }
+    }
+
+    let token = create_guest_token()?
+    let data = get_content(src.folder_id, token)?
+    let url = match find_file_link(data, src.file_id) {
+        .Url { link } => link,
+        .Empty => fail .Failed { message: "Gofile didn't send a download link" },
+        .Missing => fail .Broken { message: "this file is no longer on Gofile" },
+    }
+
+    let opts = downloader.sites.DownloadOptions {
+        headers: [downloader.sites.Header { name: "Cookie", value: "accountToken=$token" }],
+        resume: true,
+        allow_html: false,
+    }
+    downloader.sites.download(url, path, opts, on_progress)?
+}
+
+priv fn find_file_link(data: std.json.Value, file_id: str) -> FoundLink {
+    if json_str(data, "type") == "file" {
+        let did = json_str(data, "id")
+        if did == file_id || did.is_empty() {
+            let link = json_str(data, "link").trim().clone()
+            return if link.is_empty() { .Empty } else { .Url { link } }
+        }
+    }
+    for child in children_items(data) {
+        if json_str(child, "type") == "file" && json_str(child, "id") == file_id {
+            let link = json_str(child, "link").trim().clone()
+            return if link.is_empty() { .Empty } else { .Url { link } }
+        }
+    }
+    .Missing
+}

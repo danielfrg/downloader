@@ -1,0 +1,340 @@
+namespace downloader.dropbox
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn scripted_chunks(status: u16, move headers: Vec<downloader.sites.Header>, parts: [str]) -> Scripted {
+    let chunks: Vec<Vec<u8>> = [std.bytes.of_str(p) for p in parts]
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "matches file and folder shared links and normalizes dl=1" {
+    assert match_link("https://www.dropbox.com/s/abc123def/file.zip?dl=0")
+        == .Matched { link: "https://www.dropbox.com/s/abc123def/file.zip?dl=1" }
+    assert match_link("https://www.dropbox.com/scl/fi/fileid123/file.zip?rlkey=abc&dl=0#preview")
+        == .Matched { link: "https://www.dropbox.com/scl/fi/fileid123/file.zip?rlkey=abc&dl=1" }
+    assert match_link("https://www.dropbox.com/sh/fold123/folder?dl=0")
+        == .Matched { link: "https://www.dropbox.com/sh/fold123/folder?dl=1" }
+    assert match_link("https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&st=123&dl=0#frag")
+        == .Matched { link: "https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&st=123&dl=1" }
+
+    // Other Dropbox hosts, scheme-less input, raw=1, trailing slash, and idempotency.
+    assert match_link("dropbox.com/s/abc123def/file.zip")
+        == .Matched { link: "https://www.dropbox.com/s/abc123def/file.zip?dl=1" }
+    assert match_link("http://dl.dropbox.com/s/abc123def/file.zip?raw=1")
+        == .Matched { link: "https://www.dropbox.com/s/abc123def/file.zip?dl=1" }
+    assert match_link("https://dl.dropboxusercontent.com/scl/fi/fileid123/file.zip?rlkey=abc&raw=1")
+        == .Matched { link: "https://www.dropbox.com/scl/fi/fileid123/file.zip?rlkey=abc&dl=1" }
+    assert match_link("https://www.dropbox.com/sh/fold123/tok/Sub%20Folder/?dl=0")
+        == .Matched { link: "https://www.dropbox.com/sh/fold123/tok/Sub%20Folder?dl=1" }
+    assert match_link("https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&st=123&dl=1")
+        == .Matched { link: "https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&st=123&dl=1" }
+    assert clean("https://www.dropbox.com/s/abc123def/file.zip?dl=0")
+        == .Some("https://www.dropbox.com/s/abc123def/file.zip?dl=1")
+
+    for bad in [
+        "https://www.dropbox.com/home",
+        "https://www.dropbox.com",
+        "https://www.dropbox.com/",
+        "https://www.dropbox.com/login",
+        "https://www.dropbox.com/s",
+        "https://www.dropbox.com/s/",
+        "https://www.dropbox.com/sh/",
+        "https://www.dropbox.com/scl/fi/",
+        "https://www.dropbox.com/scl/fo/",
+        "https://www.dropbox.com/scl/other/abc123/file.zip",
+        "https://www.dropbox.com/s/bad!id/file.zip",
+        "https://www.dropbox.com/s/abc123/../secret.zip",
+        "https://www.dropbox.com/s/abc123/%2e%2e/secret.zip",
+        "https://www.dropbox.com/s/abc123//file.zip",
+        "https://www.dropbox.com:8080/s/abc123/file.zip",
+    ] {
+        assert match_link(bad) == .Invalid
+        assert clean(bad) is .None
+    }
+
+    for other in [
+        "https://example.com/s/abc",
+        "https://dropbox.com.example/s/abc/file.zip",
+        "https://mega.nz/file/abc#KEY",
+        "",
+    ] {
+        assert match_link(other) == .Other
+        assert clean(other) is .None
+    }
+}
+
+test "lists file with exact size and folder zip with unknown size" {
+    let state = FakeHttpState.new([
+        // 1) File link: HEAD redirect -> 200 with Content-Disposition + Content-Length.
+        scripted(302, [hdr("Location", "https://cdn.example.com/cd/0/get/tok1/file?dl=1")], ""),
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"Report 2026.zip\""),
+            hdr("Content-Length", "4096"),
+            hdr("Content-Type", "application/zip"),
+        ], ""),
+        // 2) File link: HEAD 405 -> Range GET 206 with Content-Range total.
+        scripted(405, [], ""),
+        scripted(206, [
+            hdr("Content-Range", "bytes 0-0/8192"),
+            hdr("Content-Length", "1"),
+            hdr("Content-Disposition", "attachment; filename*=UTF-8''release%20v2.tar.gz"),
+            hdr("Content-Type", "application/gzip"),
+        ], "x"),
+        // 3) Folder link: HEAD redirect -> 200 application/zip with Content-Disposition, no Content-Length.
+        scripted(302, [hdr("Location", "https://cdn.example.com/cd/0/get/tok2/archive")], ""),
+        scripted(200, [
+            hdr("Content-Type", "application/zip"),
+            hdr("Content-Disposition", "attachment; filename=\"Folder.zip\""),
+        ], ""),
+        // 4) Same folder link with different volatile `st` token -> same stable `id`.
+        scripted(200, [
+            hdr("Content-Type", "application/zip"),
+            hdr("Content-Disposition", "attachment; filename=\"Folder.zip\""),
+        ], ""),
+        // 5) Folder link without Content-Disposition -> derives `<segment>.zip` from link path.
+        scripted(200, [hdr("Content-Type", "application/zip")], ""),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let file_listing = list("https://www.dropbox.com/scl/fi/fileid123/file.zip?rlkey=abc&dl=0")?
+        assert file_listing.name == "Report 2026.zip"
+        assert file_listing.files.len() == 1
+        assert file_listing.files[0].id == "scl/fi/fileid123/file.zip"
+        assert file_listing.files[0].name == "Report 2026.zip"
+        assert file_listing.files[0].folder == ""
+        assert file_listing.files[0].size == 4096u64
+        assert file_listing.files[0].source == "https://www.dropbox.com/scl/fi/fileid123/file.zip?rlkey=abc&dl=1"
+
+        let range_listing = list("https://www.dropbox.com/s/abc123def/release.tar.gz?dl=0")?
+        assert range_listing.name == "release v2.tar.gz"
+        assert range_listing.files.len() == 1
+        assert range_listing.files[0].id == "s/abc123def/release.tar.gz"
+        assert range_listing.files[0].size == 8192u64
+
+        let folder_listing = list("https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&st=111&dl=0")?
+        assert folder_listing.name == "Folder.zip"
+        assert folder_listing.files.len() == 1
+        assert folder_listing.files[0].id == "scl/fo/foldid456/folder"
+        assert folder_listing.files[0].name == "Folder.zip"
+        assert folder_listing.files[0].folder == ""
+        assert folder_listing.files[0].size == 0u64
+        assert folder_listing.files[0].source == "https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&st=111&dl=1"
+
+        let folder_again = list("https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&st=999&dl=0")?
+        assert folder_again.files[0].id == folder_listing.files[0].id
+
+        let fallback_folder = list("https://www.dropbox.com/sh/fold123/tok/Vacation%20Photos?dl=0")?
+        assert fallback_folder.name == "Vacation Photos.zip"
+        assert fallback_folder.files[0].name == "Vacation Photos.zip"
+        assert fallback_folder.files[0].size == 0u64
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 8
+    assert reqs[0].method == .Head
+    assert reqs[0].url == "https://www.dropbox.com/scl/fi/fileid123/file.zip?rlkey=abc&dl=1"
+    assert reqs[1].url == "https://cdn.example.com/cd/0/get/tok1/file?dl=1"
+    assert reqs[2].method == .Head
+    assert reqs[3].method == .Get
+    assert downloader.sites.header(reqs[3].headers, "range") == .Some("bytes=0-0")
+}
+
+test "rejects html error or login pages as broken" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], ""),
+        scripted(200, [
+            hdr("Content-Type", "text/html"),
+            hdr("Content-Disposition", "inline; filename=\"login.html\""),
+        ], ""),
+        scripted(404, [hdr("Content-Type", "text/html; charset=utf-8")], ""),
+        scripted(429, [hdr("Retry-After", "45")], ""),
+        scripted(200, [
+            hdr("Content-Type", "text/html; charset=utf-8"),
+            hdr("Content-Disposition", "attachment; filename=\"notes.html\""),
+            hdr("Content-Length", "128"),
+        ], ""),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        assert (try list("https://www.dropbox.com/s/expired123/missing.zip?dl=0")).err() is .Some(.Broken { .. })
+        assert (try list("https://www.dropbox.com/scl/fi/private123/doc.pdf?rlkey=abc&dl=0")).err() is .Some(.Broken { .. })
+        assert (try list("https://www.dropbox.com/s/gone123/old.zip?dl=0")).err() is .Some(.Broken { .. })
+        assert (try list("https://www.dropbox.com/s/busy123/file.zip?dl=0")).err() is .Some(.Wait { seconds: 45, .. })
+
+        // Genuine shared .html file served as an attachment succeeds.
+        let ok = list("https://www.dropbox.com/s/doc123/notes.html?dl=0")?
+        assert ok.name == "notes.html"
+        assert ok.files[0].size == 128u64
+    }
+}
+
+test "fetches file with resume and folder zip without content-length" {
+    let state = FakeHttpState.new([
+        // 1) File fetch with Range resume across redirect.
+        scripted(302, [hdr("Location", "https://cdn.example.com/cd/0/get/tok1/file?dl=1")], ""),
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "efghij"),
+        // 2) Folder zip without Content-Length streamed in multiple chunks across redirect.
+        scripted(302, [hdr("Location", "https://cdn.example.com/cd/0/get/tok2/archive")], ""),
+        scripted_chunks(200, [
+            hdr("Content-Type", "application/zip"),
+            hdr("Content-Disposition", "attachment; filename=\"Folder.zip\""),
+        ], ["PK03", "folder-", "data"]),
+        // 3) Folder zip with leftover partial file when server responds 200 without Content-Length -> restarts cleanly.
+        scripted_chunks(200, [
+            hdr("Content-Type", "application/zip"),
+            hdr("Content-Disposition", "attachment; filename=\"Folder.zip\""),
+        ], ["fresh-", "zip"]),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/file.bin", "abcd")?
+        let file_bytes = fetch("https://www.dropbox.com/scl/fi/fileid123/file.bin?rlkey=abc&dl=1", "/file.bin", { _ => true })?
+        assert file_bytes == 10u64
+        assert std.sys.Fs.read_text("/file.bin")? == "abcdefghij"
+
+        let seen: Vec<u64> = []
+        let zip_bytes = fetch(
+            "https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&dl=1",
+            "/folder.zip",
+            { done => seen.push(done); true },
+        )?
+        assert zip_bytes == 15u64
+        assert std.sys.Fs.read_text("/folder.zip")? == "PK03folder-data"
+        assert seen == [4u64, 11u64, 15u64]
+
+        std.sys.write_text("/restart.zip", "stale-partial")?
+        let restart_bytes = fetch(
+            "https://www.dropbox.com/sh/fold123/folder?dl=1",
+            "/restart.zip",
+            { _ => true },
+        )?
+        assert restart_bytes == 9u64
+        assert std.sys.Fs.read_text("/restart.zip")? == "fresh-zip"
+
+        assert (try fetch("https://example.com/not-dropbox", "/bad", { _ => true })).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 5
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://www.dropbox.com/scl/fi/fileid123/file.bin?rlkey=abc&dl=1"
+    assert downloader.sites.header(reqs[0].headers, "range") == .Some("bytes=4-")
+    assert reqs[1].url == "https://cdn.example.com/cd/0/get/tok1/file?dl=1"
+    assert downloader.sites.header(reqs[1].headers, "range") == .Some("bytes=4-")
+    assert reqs[2].url == "https://www.dropbox.com/scl/fo/foldid456/folder?rlkey=xyz&dl=1"
+    assert downloader.sites.header(reqs[2].headers, "range") is .None
+}
+
+test "Sites.Live wires dropbox as a named host and rejects invalid dropbox links" {
+    let state = FakeHttpState.new([
+        scripted(200, [
+            hdr("Content-Disposition", "attachment; filename=\"demo.zip\""),
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/zip"),
+        ], ""),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/zip"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://www.dropbox.com/home") is .None
+            let cleaned = downloader.services.Sites.clean("https://www.dropbox.com/scl/fi/abc123/demo.zip?rlkey=k1&dl=0#top") ?? { assert false; return }
+            assert cleaned == "https://www.dropbox.com/scl/fi/abc123/demo.zip?rlkey=k1&dl=1"
+            assert downloader.services.Sites.site(cleaned) == "dropbox"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "demo.zip"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "scl/fi/abc123/demo.zip"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("dropbox", listed.files[0].source, "/out.zip", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.zip")? == "data"
+        }
+    }
+}

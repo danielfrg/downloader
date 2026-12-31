@@ -1,0 +1,97 @@
+namespace downloader.pixeldrain
+
+/// Lists a Pixeldrain file (`/u/{id}`) or list (`/l/{id}`) via the Pixeldrain JSON API.
+pub fn list(link: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let parsed = Link.parse(link) ?? fail .Broken { message: "this isn't a link to a file or list on Pixeldrain" }
+    if parsed.is_list { list_folder(parsed)? } else { list_file(parsed)? }
+}
+
+priv fn get_json(url: str) -> std.json.Value
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let req = downloader.sites.Request { method: .Get, url: url.clone() }
+    let (_, resp) = downloader.sites.request_follow(req)?
+    if resp.status != 200 {
+        fail downloader.sites.status_error(resp.status, resp.headers)
+    }
+    let doc = std.json.Value.parse_bytes(resp.body) ?? fail .Failed { message: "Pixeldrain sent something that isn't JSON" }
+    if (try doc.get("success")) is .Ok(sv) {
+        if sv.as_bool() is .Some(false) {
+            let msg = json_str(doc, "message")
+            let text = if msg.is_empty() { "it isn't on Pixeldrain anymore" } else { msg }
+            fail .Broken { message: text }
+        }
+    }
+    doc
+}
+
+priv fn list_file(link: Link) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let doc = get_json("$API/file/${link.id}/info")?
+    let name = json_str(doc, "name")
+    if name.is_empty() { fail .Failed { message: "Pixeldrain sent no file name" } }
+    let size = json_u64(doc, "size")
+    let file = downloader.sites.RemoteFile {
+        id: link.id.clone(),
+        name: name.clone(),
+        folder: "",
+        size,
+        source: link.id.clone(),
+    }
+    downloader.sites.Listing { name, files: [file] }
+}
+
+priv fn list_folder(link: Link) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let doc = get_json("$API/list/${link.id}")?
+    let raw_title = json_str(doc, "title").trim().clone()
+    let title = if raw_title.is_empty() { link.id.clone() } else { raw_title }
+    let folder = sanitize_folder(title)
+
+    let found = doc.get("files") ?? fail .Failed { message: "Pixeldrain sent no files" }
+    let .List { items } = found else { fail .Failed { message: "Pixeldrain sent no files" } }
+
+    let files: Vec<downloader.sites.RemoteFile> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let fid = json_str(item, "id")
+        if !is_id(fid) { continue }
+        let fname = json_str(item, "name")
+        if fname.is_empty() { continue }
+        let fsize = json_u64(item, "size")
+        files.push(downloader.sites.RemoteFile {
+            id: fid.clone(),
+            name: fname,
+            folder: folder.clone(),
+            size: fsize,
+            source: fid,
+        })
+    }
+    downloader.sites.Listing { name: title, files }
+}
+
+priv fn json_str(doc: std.json.Value, key: str) -> str {
+    if (try doc.get(key)) is .Ok(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn json_u64(doc: std.json.Value, key: str) -> u64 {
+    if (try doc.get(key)) is .Ok(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+}
+
+priv fn sanitize_folder(name: str) -> str {
+    let out = std.text.Builder.with_capacity(name.len())
+    for c in name.chars() {
+        if c == '/' || c == '\\' || c < ' ' || c == '\u{7f}' {
+            out.push_str("_")
+        } else {
+            out.push_char(c)
+        }
+    }
+    let clean = out.finish().trim().clone()
+    if clean.is_empty() || clean == "." || clean == ".." { return "_" }
+    clean
+}

@@ -187,3 +187,48 @@ test "the browser's script knows where the app is" {
         assert http.call(.Get, "/clicknload.user.js", "Host: a\";alert(1)\r\n").status != 200
     }
 }
+
+layer NoNetworkHttp: downloader.sites.Http {
+    fn send(_req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected network request" }
+    }
+    fn stream(_req: downloader.sites.Request, _on_head: |u16, [downloader.sites.Header]| -> bool, _on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected network stream" }
+    }
+}
+
+layer NoNetworkMega: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega request" }
+    }
+}
+
+test "the API accepts plain HTTP links and rejects unsupported or malformed ones" {
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory,
+            http.tls.Live, http.DnsLookup,
+            downloader.routes.OwnPages, downloader.routes.Web.App,
+            downloader.bootstrap.WebHandlers, downloader.bootstrap.ApiHandlers,
+            downloader.handlers.mcp.AppTools,
+            TestStatus, TestFiles, TestAssets,
+            downloader.services.Progress.InMemory,
+            NoNetworkMega, NoNetworkHttp,
+            downloader.gdrive.Config.Static(.None),
+            downloader.services.Sites.Live,
+            downloader.services.Downloads.Live("/downloads"),
+        } {
+            downloader.downloads.start()?
+            let added = http.call(.Post, "/api/downloads", JSON, r#"{"links":["HTTPS://Files.EXAMPLE/archive.zip#top"]}"#)
+            assert added.status == 200
+            let .Text(body) = added.body else { assert false; return }
+            assert body.contains(r#""link":"https://files.example/archive.zip""#)
+
+            let bad_scheme = http.call(.Post, "/api/downloads", JSON, r#"{"links":["ftp://files.example/archive.zip"]}"#)
+            assert bad_scheme.status == 422
+
+            let bad_mega = http.call(.Post, "/api/downloads", JSON, r#"{"links":["https://mega.nz/file/abc"]}"#)
+            assert bad_mega.status == 422
+        }
+    }
+}

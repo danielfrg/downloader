@@ -6,13 +6,32 @@ shareable service Folder { fn count() -> u64 }
 
 layer FakeSites(videos: u64): downloader.services.Sites needs { downloader.services.Progress, std.sys.Fs } {
     fn clean(link: str) -> Option<str> {
-        if link.starts_with("https://site.example/") || link.starts_with("https://box.example/") { .Some(link.clone()) } else { .None }
+        if link.starts_with("https://site.example/")
+            || link.starts_with("https://box.example/")
+            || link.starts_with("https://plain.example/")
+            || link.starts_with("https://serial.example/") { .Some(link.clone()) } else { .None }
     }
-    fn site(_link: str) -> str { "fake" }
+    fn site(link: str) -> str {
+        if link.starts_with("https://serial.example/") { return "serial" }
+        if link.starts_with("https://plain.example/") { return "plain" }
+        "fake"
+    }
     fn is_container(link: str) -> bool { link.starts_with("https://box.example/") }
+    fn is_named_host(link: str) -> bool {
+        link.starts_with("https://site.example/") || link.starts_with("https://serial.example/")
+    }
+    fn serial_sites() -> Vec<str> { ["serial"] }
     fn list(link: str) -> downloader.sites.Listing fails { downloader.sites.Error } {
         if link.contains("gone") { fail .Broken { message: "gone" } }
         if link.contains("busy") { fail .Failed { message: "busy" } }
+        if link == "https://site.example/unknown-size" {
+            let file = downloader.sites.RemoteFile { id: "exact", name: "Exact.bin", folder: "", size: 0, source: "exact" }
+            return downloader.sites.Listing { name: "Exact.bin", files: [file] }
+        }
+        if link.starts_with("https://plain.example/") {
+            let file = downloader.sites.RemoteFile { id: "plain1", name: "a.bin", folder: "", size: 3, source: "plain1" }
+            return downloader.sites.Listing { name: "a.bin", files: [file] }
+        }
         let parts = link.split("/file/")
         if parts.len() == 2 {
             let part = parts[1].clone()
@@ -22,10 +41,12 @@ layer FakeSites(videos: u64): downloader.services.Sites needs { downloader.servi
         let files = [downloader.sites.RemoteFile { id: "video$i", name: "Video.mkv", folder: "Show", size: 3, source: "$i" } for i in 0..videos]
         downloader.sites.Listing { name: "Show", files }
     }
-    fn fetch(_site: str, source: str, path: str, file: i64) fails { downloader.sites.Error } {
+    fn fetch(_site: str, source: str, path: str, file: i64) -> u64 fails { downloader.sites.Error } {
         if source == "9" { fail .Wait { message: "limit", seconds: 60 } }
-        if !downloader.services.Progress.report(file, 3) { fail .Stopped }
+        let size = if source == "exact" { 42u64 } else { 3u64 }
+        if !downloader.services.Progress.report(file, size) { fail .Stopped }
         std.sys.write_text(path, "v$source") catch { _ => fail .Failed { message: "disk" } }
+        size
     }
 }
 
@@ -315,5 +336,101 @@ test "the service sorts out which links can be used" {
         assert (try downloader.services.Downloads.give(99, [SHOW], "")) is .Err(.NotFound)
         let other = downloader.services.Downloads.add([SHOW], "", false)?[0]
         assert (try downloader.services.Downloads.give(other, [SHOW], "")) is .Err(.NotContainer)
+    }
+}
+
+test "mega and filecrypt claim their own hosts on malformed links" {
+    assert downloader.mega.match_link("https://mega.nz/file/abc") == .Invalid
+    assert downloader.filecrypt.match_link("https://filecrypt.cc/Container/bad!id") == .Invalid
+    assert downloader.mega.match_link("https://example.com/file.zip") == .Other
+    assert downloader.filecrypt.match_link("https://example.com/file.zip") == .Other
+}
+
+test "give only accepts named hosts and skips non-named links" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory,
+        FakeSites(2), downloader.services.Downloads.Live(DIR),
+    } {
+        downloader.downloads.start()?
+        let plain = "https://plain.example/a.bin"
+        let added = downloader.services.Downloads.add([plain.clone()], "", false)?
+        assert added.len() == 1
+        let box_id = downloader.services.Downloads.add([BOX], "", false)?[0]
+        downloader.services.Downloads.give(box_id, [SHOW, plain, "https://example.com/x"], "Box")?
+        work()?
+        let all = downloader.downloads.list()?
+        let box = all[0].clone()
+        assert box.id == box_id
+        assert box.skipped == 2
+        assert box.files.len() == 2
+    }
+}
+
+test "serial site runs one file at a time and propagates wait cooldown across queued files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(1) } {
+        downloader.downloads.start()?
+        let p1 = downloader.downloads.add("https://serial.example/file/1", "", true)?
+        let p2 = downloader.downloads.add("https://serial.example/file/2", "", true)?
+        let p3 = downloader.downloads.add("https://site.example/file/3", "", true)?
+        while downloader.workers.links.work()? {}
+
+        let serial = downloader.services.Sites.serial_sites()
+        let first = downloader.downloads.take(serial)?
+        assert first is .Some(_)
+        let job1 = first ?? { assert false; return }
+        assert (job1.site.clone(), job1.remote_id.clone()) == ("serial", "video1")
+
+        let second = downloader.downloads.take(serial)?
+        assert second is .Some(_)
+        let job3 = second ?? { assert false; return }
+        assert (job3.site.clone(), job3.remote_id.clone()) == ("fake", "video3")
+
+        // Serial file 2 is still blocked while serial file 1 is downloading.
+        assert downloader.downloads.take(serial)? is .None
+
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        downloader.downloads.give_back(job1, .Wait { message: "cooldown", seconds: 120 }, true)?
+
+        // Find serial file 2 and confirm cooldown propagated.
+        let all = downloader.downloads.list()?
+        let found_f2 = false
+        for pkg in all {
+            if pkg.id == p2 {
+                assert pkg.files.len() == 1
+                assert pkg.files[0].status == "queued"
+                assert pkg.files[0].retry_at == now + 120_000
+                assert pkg.files[0].error == "cooldown"
+                found_f2 = true
+            }
+            if pkg.id == p1 {
+                assert pkg.files.len() == 1
+                assert pkg.files[0].status == "queued"
+                assert pkg.files[0].retry_at == now + 120_000
+                assert pkg.files[0].error == "cooldown"
+            }
+        }
+        assert found_f2
+        assert p3 > 0
+
+        assert downloader.downloads.take(serial)? is .None
+        std.sys.Clock.Test.advance(std.time.seconds(119))
+        assert downloader.downloads.take(serial)? is .None
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert downloader.downloads.take(serial)? is .Some(_)
+    }
+}
+
+test "finish updates exact file size" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, sql.sqlite.Memory, downloader.services.Progress.InMemory, FakeSites(1) } {
+        downloader.downloads.start()?
+        downloader.downloads.add("https://site.example/unknown-size", "", true)?
+        while downloader.workers.links.work()? {}
+        assert show()?.files[0].size == 0
+        assert show()?.files[0].done == 0
+        while downloader.workers.files.work(DIR)? {}
+        let file = show()?.files[0].clone()
+        assert file.status == "finished"
+        assert file.size == 42
+        assert file.done == 42
     }
 }

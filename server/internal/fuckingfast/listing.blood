@@ -1,0 +1,88 @@
+namespace downloader.fuckingfast
+
+/// Lists a FuckingFast file by fetching its HTML page and extracting the title and estimated size.
+pub fn list(link: str) -> downloader.sites.Listing
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let parsed = Link.parse(link) ?? fail .Broken { message: "this isn't a link to a file on FuckingFast" }
+    let html = fetch_page(parsed.id)?
+    let name = extract_name(html) ?? fail .Failed { message: "FuckingFast sent no file name" }
+    let size = extract_size(html)
+    let file = downloader.sites.RemoteFile {
+        id: parsed.id.clone(),
+        name: name.clone(),
+        folder: "",
+        size,
+        source: parsed.id,
+    }
+    downloader.sites.Listing { name, files: [file] }
+}
+
+/// Fetches the HTML page for `id`, mapping HTTP errors and offline page markup to `downloader.sites.Error`.
+fn fetch_page(id: str) -> str
+    needs { downloader.sites.Http }
+    fails { downloader.sites.Error } {
+    let req = downloader.sites.Request { method: .Get, url: "$BASE/$id" }
+    let (_, resp) = downloader.sites.request_follow(req)?
+    if resp.status != 200 {
+        fail downloader.sites.status_error(resp.status, resp.headers)
+    }
+    let b = std.text.Builder.with_capacity(resp.body.len())
+    b.push_utf8_lossy(resp.body)
+    let html = b.finish()
+    if is_offline_html(html) {
+        fail .Broken { message: "this file is not on FuckingFast anymore" }
+    }
+    html
+}
+
+priv fn is_offline_html(html: str) -> bool {
+    let lower = std.text.ascii_lower_str(html)
+    lower.contains("file not found or deleted")
+        || lower.contains("<title>not found</title>")
+        || lower.contains(">file not found<")
+}
+
+priv fn extract_name(html: str) -> Option<str> {
+    if downloader.sites.between(html, "<title>", "</title>") is .Some(raw) {
+        if clean_title(raw) is .Some(name) { return .Some(name) }
+    }
+    if downloader.sites.between(html, "<meta name=\"title\" content=\"", "\"") is .Some(raw) {
+        if clean_title(raw) is .Some(name) { return .Some(name) }
+    }
+    let lower = std.text.ascii_lower_str(html)
+    if (try lower.find("<title>")) is .Ok(t_start) {
+        let content_start = t_start + 7
+        if (try lower.find_from("</title>", content_start)) is .Ok(t_end) {
+            if clean_title(html[content_start..t_end].clone()) is .Some(name) { return .Some(name) }
+        }
+    }
+    .None
+}
+
+priv fn clean_title(raw: str) -> Option<str> {
+    let name = downloader.sites.html_unescape(raw).trim().clone()
+    if name.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "not found" || lower == "fuckingfast" { return .None }
+    .Some(name)
+}
+
+priv fn extract_size(html: str) -> u64 {
+    let pos = 0u64
+    let len = html.len()
+    while pos < len {
+        let found = html.find_from("Size:", pos) ?? break
+        let after = found + 5
+        let end = after
+        while end < len {
+            let b = html.byte(end)
+            if b == '|' || b == '<' { break }
+            end += 1
+        }
+        let sz = downloader.sites.parse_human_size(html[after..end].clone())
+        if sz > 0 { return sz }
+        pos = after
+    }
+    0u64
+}

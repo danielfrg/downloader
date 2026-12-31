@@ -46,7 +46,7 @@ pub layer AppTools: downloader.mcp.Tools needs { downloader.services.Status, dow
             },
             downloader.mcp.Tool {
                 name: "add_links",
-                description: "Add links to Mega files or folders, or to Filecrypt containers. The state of a container is `opening` until a person opens its link in a browser, or give_links gives it the links there. Listing links takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing, except in containers. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
+                description: "Add links to Mega, Pixeldrain, Gofile, Archive.org, Dropbox, FuckingFast, MediaFire, 1fichier, or Google Drive, to Filecrypt containers, or to direct HTTP/HTTPS files. The state of a container is `opening` until a person opens its link in a browser, or give_links gives it the links there. Listing links takes a moment: use list_downloads until the state of the package is `choosing`, and then choose_files. With `start` everything that wasn't downloaded before is downloaded without choosing, except in containers. `folder` is where the files go, like `my-show`: only lowercase letters, numbers and single dashes.",
                 input_schema: r#"{"type":"object","properties":{"links":{"type":"array","items":{"type":"string"}},"folder":{"type":"string","pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"start":{"type":"boolean","default":false}},"required":["links"],"additionalProperties":false}"#,
             },
             downloader.mcp.Tool {

@@ -1,0 +1,233 @@
+namespace downloader.onefichier
+
+/// Downloads a 1fichier file for `source` (file ID): fetches the file page with `Cookie: LG=en`,
+/// extracts hidden form inputs (`adz`, etc.), POSTs the free-download form with `dl_no_ssl=on`,
+/// extracts the final download anchor URL, and streams the file with `resume: false`.
+pub fn fetch(source: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    if !is_id(source) {
+        fail .Broken { message: "what is saved about this file can't be read" }
+    }
+    let (final_url, resp_headers, html) = get_page(source)?
+    check_fatal_errors(html)?
+    check_wait_error(html)?
+
+    let (post_url, post_body) = match prepare_free_form(html, final_url, source)? {
+        .Some(form) => form,
+        .None => {
+            if extract_download_url(html, final_url) is .Some(direct_url) {
+                return stream_download(direct_url, final_url, path, on_progress)?
+            }
+            fail .Failed { message: "couldn't find the free download form on 1fichier" }
+        }
+    }
+
+    let cookie_header = merge_cookies(resp_headers)
+    let post_req = downloader.sites.Request {
+        method: .Post,
+        url: post_url,
+        headers: [
+            downloader.sites.Header { name: "Cookie", value: cookie_header },
+            downloader.sites.Header { name: "Referer", value: final_url },
+        ],
+        body: .Some(post_body),
+        content_type: .Some("application/x-www-form-urlencoded"),
+    }
+    let (post_final_url, post_resp) = downloader.sites.request_follow(post_req)?
+    if post_resp.status != 200 {
+        fail downloader.sites.status_error(post_resp.status, post_resp.headers)
+    }
+    let post_html = body_to_str(post_resp.body)
+    check_fatal_errors(post_html)?
+    check_wait_error(post_html)?
+
+    let dl_url = extract_download_url(post_html, post_final_url)
+        ?? fail .Failed { message: "couldn't find the download link on 1fichier" }
+    stream_download(dl_url, post_final_url, path, on_progress)?
+}
+
+priv fn stream_download(dl_url: str, referer: str, path: str, on_progress: |u64| -> bool) -> u64
+    needs { downloader.sites.Http, std.sys.Fs }
+    fails { downloader.sites.Error } {
+    let opts = downloader.sites.DownloadOptions {
+        headers: [downloader.sites.Header { name: "Referer", value: referer.clone() }],
+        resume: false,
+        allow_html: false,
+    }
+    downloader.sites.download(dl_url, path, opts, on_progress)?
+}
+
+/// Locates the free-download `<form>`, resolves its `action` URL, and builds the URL-encoded POST
+/// body containing hidden fields (such as `adz`) plus `dl_no_ssl=on` (and without `save`/`dlinline`).
+priv fn prepare_free_form(html: str, page_url: str, id: str) -> Option<(str, str)> fails { downloader.sites.Error } {
+    let lower = std.text.ascii_lower_str(html)
+    let form_marker = pick_form_marker(html, lower, id) ?? return .None
+    let inputs = downloader.sites.parse_form_inputs(html, form_marker)
+
+    let pairs: Vec<(str, str)> = []
+    for pair in move inputs {
+        let name_lower = std.text.ascii_lower_str(pair.0)
+        if name_lower == "pass" {
+            fail .Broken { message: "this 1fichier file is password-protected" }
+        }
+        if name_lower == "save" || name_lower == "dlinline" || name_lower == "dl_no_ssl" {
+            continue
+        }
+        pairs.push(move pair)
+    }
+    pairs.push(("dl_no_ssl", "on"))
+
+    let action = extract_form_action(html, lower, form_marker)
+    let post_url = if action.is_empty() {
+        page_url.clone()
+    } else {
+        downloader.sites.resolve_url(page_url, action) ?? fail .Broken { message: "invalid download form URL on 1fichier" }
+    }
+    .Some((post_url, downloader.sites.encode_form(pairs)))
+}
+
+priv fn pick_form_marker(html: str, lower: str, id: str) -> Option<str> {
+    if !lower.contains("<form") { return .None }
+    for marker in ["1fichier.com/?", "?$id", "adz", ""] {
+        if find_form_open_tag(html, lower, marker) is .Some(_) {
+            return .Some(marker.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_form_open_tag(html: str, lower: str, marker: str) -> Option<str> {
+    let pos = 0u64
+    let len = html.len()
+    while pos < len {
+        let f_start = lower.find_from("<form", pos) ?? break
+        let after = f_start + 5
+        if after < len {
+            let b = lower.byte(after)
+            if !is_ascii_ws(b) && b != '>' && b != '/' {
+                pos = after
+                continue
+            }
+        }
+        let tag_end = find_tag_end(html, after, len)
+        let f_end = lower.find_from("</form", after) ?? len
+        if marker.is_empty() || html[f_start..f_end].contains(marker) {
+            return .Some(html[f_start..tag_end].clone())
+        }
+        pos = f_end
+    }
+    .None
+}
+
+priv fn extract_form_action(html: str, lower: str, marker: str) -> str {
+    let tag = find_form_open_tag(html, lower, marker) ?? return ""
+    let raw = extract_attr(tag, "action") ?? return ""
+    downloader.sites.html_unescape(raw).trim().clone()
+}
+
+priv fn merge_cookies(headers: [downloader.sites.Header]) -> str {
+    let parts: Vec<str> = [COOKIE_EN]
+    for h in headers {
+        if std.text.ascii_lower_str(h.name) != "set-cookie" { continue }
+        let pair = if (try h.value.find(";")) is .Ok(semi) {
+            h.value[0..semi].trim().clone()
+        } else {
+            h.value.trim().clone()
+        }
+        if pair.is_empty() || !pair.contains("=") { continue }
+        let eq = pair.find("=") ?? continue
+        let key = std.text.ascii_lower_str(pair[0..eq].trim())
+        if key == "lg" || key.is_empty() { continue }
+        parts.push(pair)
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Extracts the final download URL from the post-form HTML page.
+priv fn extract_download_url(html: str, base_url: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(html)
+    let len = html.len()
+    let pos = 0u64
+    let fallback: Option<str> = .None
+
+    while pos < len {
+        let a_start = lower.find_from("<a", pos) ?? break
+        let after = a_start + 2
+        if after >= len { break }
+        if !is_ascii_ws(lower.byte(after)) {
+            pos = after
+            continue
+        }
+        let tag_end = find_tag_end(html, after, len)
+        if tag_end >= len { break }
+        let a_close = lower.find_from("</a>", tag_end + 1) ?? len
+
+        let open_tag = html[a_start..tag_end].clone()
+        let open_lower = std.text.ascii_lower_str(open_tag)
+        let inner_text = std.text.ascii_lower_str(clean_cell_text(html[tag_end + 1..a_close].clone()))
+
+        if extract_attr(open_tag, "href") is .Some(raw_href) {
+            let unescaped = downloader.sites.html_unescape(raw_href).trim().clone()
+            if validate_download_url(unescaped, base_url) is .Some(url) {
+                if inner_text.contains("start your download")
+                    || inner_text.contains("click here to download")
+                    || inner_text.contains("download the file")
+                    || inner_text.contains("cliquer ici pour télécharger") {
+                    return .Some(url)
+                }
+                if fallback is .None
+                    && (open_lower.contains("btn-orange") || open_lower.contains("ok btn-general")) {
+                    fallback = .Some(url)
+                }
+            }
+        }
+        pos = if a_close < len { a_close + 4 } else { len }
+    }
+    fallback
+}
+
+priv fn extract_attr(tag: str, attr_name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(tag)
+    let len = tag.len()
+    let pos = 0u64
+    while pos < len {
+        let found = lower.find_from(attr_name, pos) ?? return .None
+        if found > 0 {
+            let prev = lower.byte(found - 1)
+            if !is_ascii_ws(prev) {
+                pos = found + attr_name.len()
+                continue
+            }
+        }
+        let i = found + attr_name.len()
+        while i < len && is_ascii_ws(tag.byte(i)) { i += 1 }
+        if i >= len || tag.byte(i) != '=' {
+            pos = i
+            continue
+        }
+        i += 1
+        while i < len && is_ascii_ws(tag.byte(i)) { i += 1 }
+        if i >= len { return .None }
+        let b = tag.byte(i)
+        if b == '"' || b == '\'' {
+            let start = i + 1
+            let end = start
+            while end < len && tag.byte(end) != b { end += 1 }
+            return .Some(tag[start..end].clone())
+        }
+        let start = i
+        while i < len && !is_ascii_ws(tag.byte(i)) && tag.byte(i) != '>' { i += 1 }
+        return .Some(tag[start..i].clone())
+    }
+    .None
+}
+
+priv fn validate_download_url(raw: str, base_url: str) -> Option<str> {
+    if raw.is_empty() || raw.starts_with("#") { return .None }
+    let resolved = downloader.sites.resolve_url(base_url, raw) ?? return .None
+    let parsed = downloader.sites.parse_url(resolved) ?? return .None
+    if parsed.scheme != "http" && parsed.scheme != "https" { return .None }
+    if !downloader.sites.is_allowed_host(parsed.host) { return .None }
+    .Some(resolved)
+}

@@ -1,0 +1,618 @@
+/// Shared HTTP transport, SSRF guard, redirect follower, probing, and resumable downloader.
+namespace downloader.sites
+
+/// Maximum buffered response size for `Http.send` (64 MiB).
+const MAX_BUFFERED_BYTES: u64 = 67_108_864
+/// Streaming read chunk size (256 KiB), matching `internal/mega/fetch.blood`.
+const STREAM_CHUNK_BYTES: u64 = 262_144
+/// Maximum number of redirect hops followed by `request_follow`, `probe`, and `download`.
+const MAX_REDIRECT_HOPS: u64 = 10
+/// Default backoff when a server answers `429` or `503` without `Retry-After`.
+const DEFAULT_WAIT_SECONDS: u64 = 60
+/// Maximum backoff accepted from a `Retry-After` header (24 hours), preventing `i64` ms overflow.
+const MAX_WAIT_SECONDS: u64 = 86_400
+
+/// One HTTP header entry.
+@derive(Eq, Show)
+pub struct Header {
+    name: str,
+    value: str,
+}
+
+/// An outgoing HTTP request.
+@derive(Eq, Show)
+pub struct Request {
+    method: http.Method,
+    url: str,
+    headers: Vec<Header> = [],
+    body: Option<str> = .None,
+    content_type: Option<str> = .None,
+}
+
+/// A buffered HTTP response.
+@derive(Eq, Show)
+pub struct Response {
+    status: u16,
+    headers: Vec<Header>,
+    body: Vec<u8>,
+}
+
+/// Options controlling `download`.
+@derive(Eq, Show)
+pub struct DownloadOptions {
+    headers: Vec<Header> = [],
+    resume: bool = true,
+    allow_html: bool = false,
+}
+
+/// Mockable HTTP transport shared by site scrapers and the resumable downloader.
+pub service Http {
+    /// Sends a single HTTP request (without following redirects) and buffers the body up to 64 MiB.
+    fn send(req: Request) -> Response fails { Error }
+    /// Sends a single HTTP request and streams the head and body chunks. Returning `false` from
+    /// either callback aborts the stream cleanly without error.
+    fn stream(req: Request, on_head: |u16, [Header]| -> bool, on_chunk: |[u8]| -> bool) fails { Error }
+}
+
+/// Whether `ip` is permitted by the SSRF policy: blocks loopback (`127.0.0.0/8`, `::1`),
+/// unspecified (`0.0.0.0/8`, `::`), and link-local (`169.254.0.0/16`, `fe80::/10`), while
+/// allowing RFC 1918 LAN addresses and public IPs.
+pub fn is_allowed_ip(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_allowed_ipv4(v4),
+        .V6(v6) => is_allowed_ipv6(v6),
+    }
+}
+
+priv fn is_allowed_ipv4(v4: std.sys.Ipv4Addr) -> bool {
+    let o = v4.octets()
+    if o[0] == 127u8 { return false }
+    if o[0] == 0u8 { return false }
+    if o[0] == 169u8 && o[1] == 254u8 { return false }
+    true
+}
+
+priv fn is_allowed_ipv6(v6: std.sys.Ipv6Addr) -> bool {
+    if v6 == std.sys.Ipv6Addr.LOCALHOST { return false }
+    if v6 == std.sys.Ipv6Addr.UNSPECIFIED { return false }
+    let o = v6.octets()
+    // Link-local `fe80::/10`.
+    if o[0] == 0xfeu8 && (o[1] & 0xc0u8) == 0x80u8 { return false }
+    // IPv4-mapped IPv6 `::ffff:0:0/96`.
+    let mapped = o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8 && o[4] == 0u8
+        && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8 && o[8] == 0u8 && o[9] == 0u8
+        && o[10] == 0xffu8 && o[11] == 0xffu8
+    if mapped {
+        return is_allowed_ipv4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+    }
+    true
+}
+
+/// Whether `host` (domain name or IP literal, optionally bracketed) is permitted by the SSRF policy.
+pub fn is_allowed_host(host: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.starts_with("[") && h.ends_with("]") && h.len() >= 2 {
+        h = h[1..h.len() - 1].clone()
+    }
+    while h.ends_with(".") {
+        h = h[0..h.len() - 1].clone()
+    }
+    if h.is_empty() { return false }
+    if h == "localhost" || h.ends_with(".localhost") { return false }
+    if (try std.sys.IpAddr.parse(h)) is .Ok(ip) {
+        return is_allowed_ip(ip)
+    }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '/' || b == '\\' || b == '@' || b == '%' || b == ':' { return false }
+    }
+    true
+}
+
+/// Validates that `url` uses `http`/`https` and an allowed host.
+priv fn check_url_allowed(url: str) -> ParsedUrl fails { Error } {
+    let parsed = parse_url(url) ?? fail .Broken { message: "invalid link" }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail .Broken { message: "unsupported link scheme" }
+    }
+    if !is_allowed_host(parsed.host) {
+        fail .Broken { message: "blocked host" }
+    }
+    parsed
+}
+
+/// Resolves `host` via `http.HostLookup` and rejects any disallowed resolved IP before dialing.
+fn resolve_allowed(url: str) -> Vec<str> needs { http.HostLookup } fails { Error } {
+    let parsed = check_url_allowed(url)?
+    let addrs = try { http.HostLookup.resolve(parsed.host)? } catch {
+        http.FetchError.NoAddress { host } => fail .Failed { message: "can't find $host" },
+        http.FetchError.Cancelled {} => fail .Stopped,
+        http.FetchError.Timeout {} => fail .Failed { message: "it took too long" },
+        _ => fail .Failed { message: "can't resolve host" },
+    }
+    if addrs.is_empty() { fail .Failed { message: "can't find ${parsed.host}" } }
+    for addr in addrs {
+        let ip = std.sys.IpAddr.parse(addr) ?? fail .Failed { message: "invalid resolved address" }
+        if !is_allowed_ip(ip) {
+            fail .Broken { message: "blocked address" }
+        }
+    }
+    addrs
+}
+
+/// Pins already-validated addresses so `HttpStream.open` cannot re-resolve to a different IP.
+priv layer FixedLookup(addrs: Vec<str>): http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { addrs.clone() }
+}
+
+priv fn build_client_request(req: Request, streaming: bool) -> http.ClientRequest fails { Error } {
+    try {
+        let creq = http.ClientRequest.new(req.method, req.url)
+        for h in req.headers {
+            creq = creq.with_added_header(h.name, h.value)?
+        }
+        if req.content_type is .Some(ct) && header(req.headers, "content-type") is .None {
+            creq = creq.with_header("Content-Type", ct)?
+        }
+        if req.body is .Some(body) {
+            creq = creq.with_bytes_body(std.bytes.of_str(body))
+        }
+        if streaming {
+            creq = creq.with_timeout(http.ClientTimeout { total_ms: 0, ..http.ClientTimeout.default() })
+        }
+        creq
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => fail .Broken { message: "invalid request header" },
+    }
+}
+
+priv fn convert_headers(ch: http.ClientHeaders) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for e in ch.entries() {
+        let b = std.text.Builder.with_capacity(e.value.len())
+        b.push_utf8_lossy(e.value)
+        out.push(Header { name: e.name.clone(), value: b.finish() })
+    }
+    out
+}
+
+pub layer Http.Live: Http needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn send(req: Request) -> Response fails { Error } {
+        let addrs = resolve_allowed(req.url)?
+        let creq = build_client_request(req, false)?
+        let cfg = http.StreamConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            max_body_bytes: .Some(MAX_BUFFERED_BYTES),
+        }
+        provide { FixedLookup(addrs) } {
+            try {
+                let stream = http.HttpStream.open(creq, cfg)?
+                defer http.HttpStream.close(move stream)
+                let status = stream.status()
+                let headers = convert_headers(stream.headers())
+                let body = stream.read_all_bytes()?
+                Response { status, headers, body }
+            } catch {
+                http.ClientError.Request { kind, .. } => fail broken_off(kind),
+                http.ClientError.Response { status, .. } => fail .Failed { message: "the answer couldn't be read (status $status)" },
+            }
+        }
+    }
+
+    fn stream(req: Request, on_head: |u16, [Header]| -> bool, on_chunk: |[u8]| -> bool) fails { Error } {
+        let addrs = resolve_allowed(req.url)?
+        let creq = build_client_request(req, true)?
+        let cfg = http.StreamConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            read_chunk_bytes: STREAM_CHUNK_BYTES,
+        }
+        provide { FixedLookup(addrs) } {
+            try {
+                let stream = http.HttpStream.open(creq, cfg)?
+                defer http.HttpStream.close(move stream)
+                let status = stream.status()
+                let headers = convert_headers(stream.headers())
+                if !on_head(status, headers) {
+                    stream.abort()
+                    return
+                }
+                while stream.next_chunk()? is .Some(chunk) {
+                    if !on_chunk(chunk) {
+                        stream.abort()
+                        return
+                    }
+                }
+            } catch {
+                http.ClientError.Request { kind, .. } => fail broken_off(kind),
+                http.ClientError.Response { status, .. } => fail .Failed { message: "the answer couldn't be read (status $status)" },
+            }
+        }
+    }
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+priv fn effective_port(u: ParsedUrl) -> u16 {
+    u.port ?? (if u.scheme == "https" { 443u16 } else { 80u16 })
+}
+
+priv fn same_origin(a: ParsedUrl, b: ParsedUrl) -> bool {
+    a.scheme == b.scheme && a.host == b.host && effective_port(a) == effective_port(b)
+}
+
+priv fn strip_sensitive_headers(move headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in move headers {
+        let lower = std.text.ascii_lower_str(h.name)
+        if lower == "authorization" || lower == "cookie" { continue }
+        out.push(move h)
+    }
+    out
+}
+
+priv fn strip_body_headers(move headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in move headers {
+        let lower = std.text.ascii_lower_str(h.name)
+        if lower == "content-type" || lower == "content-length" { continue }
+        out.push(move h)
+    }
+    out
+}
+
+priv fn without_header(headers: [Header], name: str) -> Vec<Header> {
+    let want = std.text.ascii_lower_str(name)
+    let out: Vec<Header> = []
+    for h in headers {
+        if std.text.ascii_lower_str(h.name) != want {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn advance_redirect(move current: Request, current_parsed: ParsedUrl, status: u16, location: str) -> (Request, ParsedUrl) fails { Error } {
+    let next_url = resolve_url(current.url, location) ?? fail .Broken { message: "invalid redirect location" }
+    let next_parsed = check_url_allowed(next_url)?
+    let headers = if same_origin(current_parsed, next_parsed) {
+        current.headers
+    } else {
+        strip_sensitive_headers(move current.headers)
+    }
+    let switch_to_get = (status == 303 && current.method != .Get && current.method != .Head)
+        || ((status == 301 || status == 302) && current.method == .Post)
+    let method = if switch_to_get { http.Method.Get } else { current.method }
+    let body: Option<str> = if switch_to_get { .None } else { current.body }
+    let content_type: Option<str> = if switch_to_get { .None } else { current.content_type }
+    if switch_to_get {
+        headers = strip_body_headers(move headers)
+    }
+    let next_req = Request { method, url: next_url, headers, body, content_type }
+    (next_req, next_parsed)
+}
+
+/// Sends `req` following `301`/`302`/`303`/`307`/`308` redirects up to 10 hops.
+/// Checks SSRF on every hop, resolves relative `Location`, switches `POST` -> `GET` on
+/// `301`/`302`/`303`, and strips `Authorization`/`Cookie` on cross-host hops.
+pub fn request_follow(req: Request) -> (str, Response) needs { Http } fails { Error } {
+    let current = req.clone()
+    let current_parsed = check_url_allowed(current.url)?
+    let hops = 0u64
+    loop {
+        let resp = Http.send(current)?
+        if is_redirect_status(resp.status) {
+            if header(resp.headers, "location") is .Some(loc) {
+                if hops >= MAX_REDIRECT_HOPS {
+                    fail .Failed { message: "too many redirects" }
+                }
+                let (next_req, next_parsed) = advance_redirect(move current, current_parsed, resp.status, loc)?
+                current = next_req
+                current_parsed = next_parsed
+                hops += 1
+                continue
+            }
+        }
+        return (current.url, resp)
+    }
+}
+
+/// Maps an HTTP error status code to a `downloader.sites.Error`.
+pub fn status_error(status: u16, headers: [Header]) -> Error {
+    match status {
+        404 | 410 => .Broken { message: "the file is no longer available (status $status)" },
+        429 => .Wait { message: "too many requests", seconds: parse_retry_after(headers) ?? DEFAULT_WAIT_SECONDS },
+        503 => .Wait { message: "the server is busy", seconds: parse_retry_after(headers) ?? DEFAULT_WAIT_SECONDS },
+        _ => .Failed { message: "the server answered with status $status" },
+    }
+}
+
+priv fn parse_retry_after(headers: [Header]) -> Option<u64> {
+    let val = header(headers, "retry-after") ?? return .None
+    let n = std.num.parse_u64(val.trim()) ?? return .None
+    .Some(std.num.min(n, MAX_WAIT_SECONDS))
+}
+
+/// Probes `url` with `HEAD` (following redirects). If the server answers `405`, `501`, or `403`,
+/// retries with `GET` + `Range: bytes=0-0` reading response headers only.
+pub fn probe(url: str, headers: Vec<Header>) -> (str, u16, Vec<Header>) needs { Http } fails { Error } {
+    let head_req = Request { method: .Head, url: url.clone(), headers: headers.clone(), body: .None, content_type: .None }
+    let (final_url, resp) = request_follow(head_req)?
+    if resp.status != 405 && resp.status != 501 && resp.status != 403 {
+        return (final_url, resp.status, resp.headers)
+    }
+
+    let get_headers = without_header(headers, "range")
+    get_headers.push(Header { name: "Range", value: "bytes=0-0" })
+    let current = Request { method: .Get, url: url.clone(), headers: get_headers, body: .None, content_type: .None }
+    let current_parsed = check_url_allowed(current.url)?
+    let hops = 0u64
+    loop {
+        let got_status: u16 = 0
+        let got_headers: Vec<Header> = []
+        Http.stream(
+            current,
+            { status, resp_headers =>
+                got_status = status
+                got_headers = [h.clone() for h in resp_headers]
+                false
+            },
+            { _ => false },
+        )?
+        if is_redirect_status(got_status) {
+            if header(got_headers, "location") is .Some(loc) {
+                if hops >= MAX_REDIRECT_HOPS {
+                    fail .Failed { message: "too many redirects" }
+                }
+                let (next_req, next_parsed) = advance_redirect(move current, current_parsed, got_status, loc)?
+                current = next_req
+                current_parsed = next_parsed
+                hops += 1
+                continue
+            }
+        }
+        return (current.url, got_status, got_headers)
+    }
+}
+
+priv fn parse_content_range_start(header_value: str) -> Option<u64> {
+    let trimmed = header_value.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if !lower.starts_with("bytes ") { return .None }
+    let after = trimmed[6..trimmed.len()].trim()
+    let dash = after.find("-") ?? return .None
+    let n = std.num.parse_u64(after[0..dash].trim()) ?? return .None
+    .Some(n)
+}
+
+priv fn parse_content_length(headers: [Header]) -> Option<u64> {
+    let val = header(headers, "content-length") ?? return .None
+    let n = std.num.parse_u64(val.trim()) ?? return .None
+    .Some(n)
+}
+
+/// Streams a file from `url` to `path`, following redirects and resuming existing partial data
+/// when `opts.resume` is `true`. Returns the exact total number of bytes stored at `path`.
+pub fn download(url: str, path: str, opts: DownloadOptions, on_progress: |u64| -> bool) -> u64
+    needs { Http, std.sys.Fs }
+    fails { Error } {
+    try {
+        let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move file)
+
+        let existing = std.sys.Fs.size(file)?
+        if !opts.resume && existing > 0 {
+            std.sys.Fs.truncate(file, 0)?
+            existing = 0
+        }
+
+        loop {
+            let base_headers = without_header(opts.headers, "range")
+            let sent_range = opts.resume && existing > 0
+            if sent_range {
+                base_headers.push(Header { name: "Range", value: "bytes=$existing-" })
+            }
+
+            let current = Request { method: .Get, url: url.clone(), headers: base_headers, body: .None, content_type: .None }
+            let current_parsed = check_url_allowed(current.url)?
+            let hops = 0u64
+
+            let restart_without_range = false
+            let finished_bytes: Option<u64> = .None
+
+            loop {
+                let got_status: u16 = 0
+                let got_headers: Vec<Header> = []
+                let expected_body: Option<u64> = .None
+                let expected_total: Option<u64> = .None
+                let truncated_for_200 = false
+                let head_err: Option<Error> = .None
+                let is_redirect = false
+                let is_416 = false
+                let bad_206_range = false
+
+                let started_writing = false
+                let start_offset = 0u64
+                let received = 0u64
+                let write_err: Option<Error> = .None
+                let stopped = false
+
+                Http.stream(
+                    current,
+                    { status, resp_headers =>
+                        got_status = status
+                        got_headers = [h.clone() for h in resp_headers]
+
+                        if is_redirect_status(status) && header(resp_headers, "location") is .Some(_) {
+                            is_redirect = true
+                            return false
+                        }
+
+                        if status == 416 && sent_range {
+                            is_416 = true
+                            return false
+                        }
+
+                        if status != 200 && status != 206 {
+                            head_err = .Some(status_error(status, resp_headers))
+                            return false
+                        }
+
+                        if !opts.allow_html {
+                            if header(resp_headers, "content-type") is .Some(ct)
+                                && is_html_content_type(ct)
+                                && !is_attachment_disposition(resp_headers) {
+                                head_err = .Some(.Failed { message: "server returned HTML instead of a file" })
+                                return false
+                            }
+                        }
+
+                        expected_body = parse_content_length(resp_headers)
+
+                        if status == 206 {
+                            if existing > 0 {
+                                if header(resp_headers, "content-range") is .Some(cr) {
+                                    if parse_content_range_start(cr) is .Some(start) && start == existing {
+                                        expected_total = parse_content_range_total(cr)
+                                    } else {
+                                        bad_206_range = true
+                                        return false
+                                    }
+                                } else {
+                                    bad_206_range = true
+                                    return false
+                                }
+                            } else if header(resp_headers, "content-range") is .Some(cr) {
+                                if parse_content_range_start(cr) is .Some(start) {
+                                    if start != 0 {
+                                        head_err = .Some(.Failed { message: "server returned unexpected byte range" })
+                                        return false
+                                    }
+                                } else {
+                                    head_err = .Some(.Failed { message: "server returned unexpected byte range" })
+                                    return false
+                                }
+                                expected_total = parse_content_range_total(cr)
+                            }
+                        } else if existing > 0 {
+                            // 200 OK: truncate any leftover partial file before writing from offset 0.
+                            try {
+                                std.sys.Fs.truncate(file, 0)?
+                            } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    head_err = .Some(.Failed { message: "can't write the file: ${std.text.show(kind)}" })
+                                    return false
+                                }
+                            }
+                            truncated_for_200 = true
+                        }
+                        true
+                    },
+                    { chunk =>
+                        if !started_writing {
+                            start_offset = try {
+                                std.sys.Fs.size(file)?
+                            } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    write_err = .Some(.Failed { message: "can't inspect the file: ${std.text.show(kind)}" })
+                                    return false
+                                }
+                            }
+                            started_writing = true
+                        }
+                        let at = start_offset + received
+                        let wrote = 0u64
+                        while wrote < chunk.len() {
+                            let step = try {
+                                std.sys.Fs.write_at(file, at + wrote, chunk[wrote..chunk.len()])?
+                            } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    write_err = .Some(.Failed { message: "can't write the file: ${std.text.show(kind)}" })
+                                    return false
+                                }
+                            }
+                            if step == 0 {
+                                write_err = .Some(.Failed { message: "can't write the file: short write" })
+                                return false
+                            }
+                            wrote += step
+                        }
+                        received += chunk.len()
+                        if !on_progress(start_offset + received) {
+                            stopped = true
+                            return false
+                        }
+                        true
+                    },
+                )?
+
+                if truncated_for_200 { existing = 0 }
+
+                if is_redirect {
+                    let loc = header(got_headers, "location") ?? fail .Broken { message: "invalid redirect location" }
+                    if hops >= MAX_REDIRECT_HOPS {
+                        fail .Failed { message: "too many redirects" }
+                    }
+                    let (next_req, next_parsed) = advance_redirect(move current, current_parsed, got_status, loc)?
+                    current = next_req
+                    current_parsed = next_parsed
+                    hops += 1
+                    continue
+                }
+
+                if is_416 {
+                    if header(got_headers, "content-range") is .Some(cr) {
+                        if parse_content_range_total(cr) is .Some(total) && total == existing {
+                            if !on_progress(existing) { fail .Stopped }
+                            std.sys.Fs.sync(file, .Stable)?
+                            finished_bytes = .Some(existing)
+                            break
+                        }
+                    }
+                    std.sys.Fs.truncate(file, 0)?
+                    existing = 0
+                    restart_without_range = true
+                    break
+                }
+
+                if bad_206_range {
+                    std.sys.Fs.truncate(file, 0)?
+                    existing = 0
+                    restart_without_range = true
+                    break
+                }
+
+                if stopped { fail .Stopped }
+                if head_err is .Some(e) { fail e }
+                if write_err is .Some(e) { fail e }
+
+                if expected_body is .Some(exp) {
+                    if received < exp { fail .Failed { message: "the connection ended too early" } }
+                    if received > exp { fail .Failed { message: "the server sent more data than expected" } }
+                }
+                let base_offset = if got_status == 206 { existing } else { 0u64 }
+                let total_written = base_offset + received
+                if expected_total is .Some(tot) && total_written != tot {
+                    fail .Failed { message: "the connection ended too early" }
+                }
+
+                std.sys.Fs.sync(file, .Stable)?
+                finished_bytes = .Some(total_written)
+                break
+            }
+
+            if finished_bytes is .Some(total) { return total }
+            if restart_without_range { continue }
+            fail .Failed { message: "download did not complete" }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Failed { message: "can't write the file: ${std.text.show(kind)}" },
+        _ => ?,
+    }
+}

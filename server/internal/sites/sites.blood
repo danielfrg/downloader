@@ -32,6 +32,17 @@ pub enum Error {
     Stopped,
 }
 
+/// Whether a user-supplied link belongs to a site, and in what form.
+@derive(Eq, Show)
+pub enum LinkMatch {
+    /// Recognized and normalized to a canonical link.
+    Matched { link: str },
+    /// Belongs to this site's host, but is malformed or missing required parts.
+    Invalid,
+    /// Belongs to some other site.
+    Other,
+}
+
 /// What a connection that didn't work means.
 pub fn broken_off(error: http.RequestError) -> Error {
     // The app stops.

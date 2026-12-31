@@ -64,6 +64,28 @@ test "links are read, old and new" {
     }
 }
 
+test "match_link distinguishes valid, malformed Mega links, and other hosts" {
+    assert match_link("https://mega.nz/file/abc-1_2D#KEY") == .Matched { link: "https://mega.nz/file/abc-1_2D#KEY" }
+    assert match_link("https://mega.co.nz/#!abc!KEY") == .Matched { link: "https://mega.nz/file/abc#KEY" }
+    assert match_link("https://www.mega.io/folder/abc#KEY") == .Matched { link: "https://mega.nz/folder/abc#KEY" }
+    for bad_mega in [
+        "https://mega.nz/file/abc",
+        "https://mega.nz/",
+        "https://mega.nz",
+        "https://mega.co.nz/file/a\"b#KEY",
+        "https://mega.io/unknown/path",
+    ] {
+        assert match_link(bad_mega) == .Invalid
+    }
+    for other in [
+        "",
+        "https://example.com/file.zip",
+        "https://mega.nz.example.com/file/abc#KEY",
+    ] {
+        assert match_link(other) == .Other
+    }
+}
+
 const FOLDER_KEY: str = "MjM0NTY3ODk6Ozw9Pj9AQQ"
 const NAME: str = "HBhdUyTNYrtufr4HW9o_RQoHafcrA8kBRIc6RwEmEFc"
 const DIR_KEY: str = "zKoTyxyZBHfOrjgOEr5XKA"

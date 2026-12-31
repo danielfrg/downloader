@@ -1,0 +1,273 @@
+namespace downloader.archive
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "matches details and download links and claims host" {
+    assert match_link("archive.org/details/my-item") == .Matched { link: "https://archive.org/details/my-item" }
+    assert match_link("https://www.archive.org/details/my-item/?tab=reviews#top") == .Matched { link: "https://archive.org/details/my-item" }
+    assert match_link("http://archive.org/details/software.v1_2") == .Matched { link: "https://archive.org/details/software.v1_2" }
+    assert match_link("archive.org/download/my-item") == .Matched { link: "https://archive.org/details/my-item" }
+    assert match_link("https://archive.org/download/my-item/") == .Matched { link: "https://archive.org/details/my-item" }
+    assert match_link("archive.org/download/my-item/sub/movie.mp4") == .Matched { link: "https://archive.org/download/my-item/sub/movie.mp4" }
+    assert match_link("https://archive.org/download/my-item/sub/my%20movie.mp4?dl=1#p") == .Matched { link: "https://archive.org/download/my-item/sub/my%20movie.mp4" }
+
+    for bad in [
+        "https://archive.org/about/",
+        "https://archive.org/about",
+        "https://archive.org/",
+        "https://archive.org",
+        "https://archive.org/details/",
+        "https://archive.org/download/",
+        "https://archive.org/details/my-item/extra",
+        "https://archive.org/details/..",
+        "https://archive.org/details/bad!item",
+        "https://archive.org/download/my-item/../secret",
+        "https://archive.org/download/my-item/%2e%2e/secret",
+        "https://archive.org/download/my-item/a//b.mp4",
+        "https://archive.org/details/${"a".repeat(129)}",
+    ] {
+        assert match_link(bad) == .Invalid
+    }
+
+    for other in [
+        "",
+        "https://example.com/details/my-item",
+        "https://archive.org.example.com/details/my-item",
+    ] {
+        assert match_link(other) == .Other
+    }
+}
+
+test "lists item via metadata JSON API" {
+    let item_json = "{\"metadata\":{\"title\":\"Classic Films / Vol 1\"},\"files\":[{\"name\":\"my-item_meta.xml\",\"size\":\"1234\",\"format\":\"Metadata\"},{\"name\":\"my-item_files.xml\",\"size\":\"5678\"},{\"name\":\"my-item_meta.sqlite\",\"size\":\"9012\"},{\"name\":\"my-item_archive.torrent\",\"size\":\"3456\"},{\"name\":\"__ia_thumb.jpg\",\"size\":\"789\"},{\"name\":\"sub/movie.mp4\",\"size\":\"1048576\"},{\"name\":\"readme.txt\",\"size\":512}]}"
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], item_json),
+        scripted(200, [hdr("Content-Type", "application/json")], "{}"),
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"metadata\":{\"title\":\"Empty\"},\"files\":[]}"),
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"metadata\":{\"title\":\"Sidecars Only\"},\"files\":[{\"name\":\"only_meta.xml\",\"size\":\"100\"}]}"),
+        scripted(404, [hdr("Content-Type", "application/json")], "{}"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://archive.org/details/my-item")?
+        assert listing.name == "Classic Films / Vol 1"
+        assert listing.files.len() == 2
+
+        assert listing.files[0].id == "my-item/sub/movie.mp4"
+        assert listing.files[0].name == "movie.mp4"
+        assert listing.files[0].folder == "Classic Films _ Vol 1/sub"
+        assert listing.files[0].size == 1_048_576u64
+        assert listing.files[0].source == "my-item/sub/movie.mp4"
+
+        assert listing.files[1].id == "my-item/readme.txt"
+        assert listing.files[1].name == "readme.txt"
+        assert listing.files[1].folder == "Classic Films _ Vol 1"
+        assert listing.files[1].size == 512u64
+        assert listing.files[1].source == "my-item/readme.txt"
+
+        assert (try list("https://archive.org/details/missing-item")).err() is .Some(.Broken { .. })
+        assert (try list("https://archive.org/details/empty-item")).err() is .Some(.Broken { .. })
+        assert (try list("https://archive.org/details/sidecars-only")).err() is .Some(.Broken { .. })
+        assert (try list("https://archive.org/download/gone-item")).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 5
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://archive.org/metadata/my-item"
+    assert reqs[1].url == "https://archive.org/metadata/missing-item"
+    assert reqs[2].url == "https://archive.org/metadata/empty-item"
+    assert reqs[3].url == "https://archive.org/metadata/sidecars-only"
+    assert reqs[4].url == "https://archive.org/metadata/gone-item"
+}
+
+test "lists single download file" {
+    let state = FakeHttpState.new([
+        scripted(302, [hdr("Location", "https://cdn.example.com/items/my-item/sub/movie.mp4")], ""),
+        scripted(200, [
+            hdr("Content-Type", "video/mp4"),
+            hdr("Content-Length", "2097152"),
+        ], ""),
+        scripted(405, [], ""),
+        scripted(206, [
+            hdr("Content-Type", "application/octet-stream"),
+            hdr("Content-Range", "bytes 0-0/4096"),
+            hdr("Content-Disposition", "attachment; filename=\"renamed clip.bin\""),
+        ], "x"),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], "<html>login</html>"),
+        scripted(404, [hdr("Content-Type", "text/plain")], "not found"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://archive.org/download/my-item/sub/movie.mp4")?
+        assert listing.name == "movie.mp4"
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "my-item/sub/movie.mp4"
+        assert listing.files[0].name == "movie.mp4"
+        assert listing.files[0].folder == ""
+        assert listing.files[0].size == 2_097_152u64
+        assert listing.files[0].source == "my-item/sub/movie.mp4"
+
+        let fallback = list("https://archive.org/download/my-item/sub/clip%201.bin")?
+        assert fallback.name == "renamed clip.bin"
+        assert fallback.files.len() == 1
+        assert fallback.files[0].id == "my-item/sub/clip 1.bin"
+        assert fallback.files[0].name == "renamed clip.bin"
+        assert fallback.files[0].size == 4096u64
+        assert fallback.files[0].source == "my-item/sub/clip 1.bin"
+
+        assert (try list("https://archive.org/download/my-item/gated.bin")).err() is .Some(.Broken { .. })
+        assert (try list("https://archive.org/download/my-item/missing.bin")).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 6
+    assert reqs[0].method == .Head
+    assert reqs[0].url == "https://archive.org/download/my-item/sub/movie.mp4"
+    assert reqs[1].method == .Head
+    assert reqs[1].url == "https://cdn.example.com/items/my-item/sub/movie.mp4"
+    assert reqs[2].method == .Head
+    assert reqs[2].url == "https://archive.org/download/my-item/sub/clip%201.bin"
+    assert reqs[3].method == .Get
+    assert reqs[3].url == "https://archive.org/download/my-item/sub/clip%201.bin"
+    assert downloader.sites.header(reqs[3].headers, "range") == .Some("bytes=0-0")
+}
+
+test "fetches with percent-encoded path and resume" {
+    let state = FakeHttpState.new([
+        scripted(302, [hdr("Location", "https://cdn.example.com/items/my-item/sub/my%20movie%20%231%20%28HD%29.mp4")], ""),
+        scripted(206, [
+            hdr("Content-Range", "bytes 4-9/10"),
+            hdr("Content-Length", "6"),
+            hdr("Content-Type", "video/mp4"),
+        ], "efghij"),
+        scripted(404, [hdr("Content-Type", "text/plain")], "gone"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        std.sys.write_text("/part", "abcd")?
+        let got = fetch("my-item/sub/my movie #1 (HD).mp4", "/part", { _ => true })?
+        assert got == 10u64
+        assert std.sys.Fs.read_text("/part")? == "abcdefghij"
+
+        assert (try fetch("my-item/missing.bin", "/missing", { _ => true })).err() is .Some(.Broken { .. })
+        assert (try fetch("bad-source-no-slash", "/bad", { _ => true })).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 3
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://archive.org/download/my-item/sub/my%20movie%20%231%20%28HD%29.mp4"
+    assert downloader.sites.header(reqs[0].headers, "range") == .Some("bytes=4-")
+    assert reqs[1].method == .Get
+    assert reqs[1].url == "https://cdn.example.com/items/my-item/sub/my%20movie%20%231%20%28HD%29.mp4"
+    assert downloader.sites.header(reqs[1].headers, "range") == .Some("bytes=4-")
+    assert reqs[2].url == "https://archive.org/download/my-item/missing.bin"
+}
+
+test "Sites.Live wires archive as a named host and rejects invalid archive links" {
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "application/json")], "{\"metadata\":{\"title\":\"Demo Item\"},\"files\":[{\"name\":\"sub/demo file.bin\",\"size\":\"4\"}]}"),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            assert downloader.services.Sites.clean("https://archive.org/about/") is .None
+            let cleaned = downloader.services.Sites.clean("archive.org/download/my-item") ?? { assert false; return }
+            assert cleaned == "https://archive.org/details/my-item"
+            assert downloader.services.Sites.site(cleaned) == "archive"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "Demo Item"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "my-item/sub/demo file.bin"
+            assert listed.files[0].folder == "Demo Item/sub"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("archive", listed.files[0].source, "/out.bin", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.bin")? == "data"
+        }
+    }
+}

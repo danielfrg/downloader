@@ -174,7 +174,9 @@
           <PackageTable {rows} selected={selectedId} onselect={(id) => (selectedId = id)} onopen={choose} />
         {:else}
           <p class="empty">
-            {all.length === 0 ? "Nothing here yet. Add a link to a file or folder on Mega, or to Filecrypt." : "Nothing matches."}
+            {all.length === 0
+              ? "Nothing here yet. Add a link to a supported site, a Filecrypt container, or a direct HTTP file."
+              : "Nothing matches."}
           </p>
         {/if}
       </div>

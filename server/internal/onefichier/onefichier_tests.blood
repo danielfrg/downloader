@@ -1,0 +1,300 @@
+namespace downloader.onefichier
+
+struct Scripted {
+    status: u16,
+    headers: Vec<downloader.sites.Header>,
+    chunks: Vec<Vec<u8>>,
+}
+
+struct FakeHttpState {
+    responses: Vec<Scripted>,
+    requests: Vec<downloader.sites.Request>,
+    next: u64,
+}
+
+fn FakeHttpState.new(move responses: Vec<Scripted>) -> std.sync.Shared<std.sync.Mutex<FakeHttpState>> {
+    std.sync.Shared.new_mutex<FakeHttpState>(FakeHttpState { responses, requests: [], next: 0 })
+}
+
+fn FakeHttpState.close(move state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+fn FakeHttpState.recorded(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>) -> Vec<downloader.sites.Request> {
+    std.sync.Shared.with_mutex(state, { mut s => s.requests.clone() })
+}
+
+fn scripted(status: u16, move headers: Vec<downloader.sites.Header>, body: str) -> Scripted {
+    let chunks: Vec<Vec<u8>> = if body.is_empty() { [] } else { [std.bytes.of_str(body)] }
+    Scripted { status, headers, chunks }
+}
+
+fn hdr(name: str, value: str) -> downloader.sites.Header {
+    downloader.sites.Header { name: name.clone(), value: value.clone() }
+}
+
+layer FakeHttp(state: std.sync.Shared<std.sync.Mutex<FakeHttpState>>): downloader.sites.Http {
+    fn send(req: downloader.sites.Request) -> downloader.sites.Response fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected request in FakeHttp" }
+        let body: Vec<u8> = []
+        for chunk in reply.chunks {
+            for b in chunk { body.push(b) }
+        }
+        downloader.sites.Response { status: reply.status, headers: reply.headers, body }
+    }
+
+    fn stream(req: downloader.sites.Request, on_head: |u16, [downloader.sites.Header]| -> bool, on_chunk: |[u8]| -> bool) fails { downloader.sites.Error } {
+        let reply = std.sync.Shared.with_mutex(state, { mut s =>
+            s.requests.push(req.clone())
+            let idx = s.next
+            s.next += 1
+            if idx < s.responses.len() { Option.Some(s.responses[idx].clone()) } else { Option.None }
+        }) ?? fail .Failed { message: "unexpected stream request in FakeHttp" }
+        if !on_head(reply.status, reply.headers) { return }
+        for chunk in reply.chunks {
+            if !on_chunk(chunk) { return }
+        }
+    }
+}
+
+layer DummyMegaApi: downloader.mega.Api {
+    fn ask(_folder: str, _question: str) -> str fails { downloader.sites.Error } {
+        fail .Failed { message: "unexpected mega call" }
+    }
+}
+
+test "matches 1fichier and alias domains in query and subdomain forms" {
+    for good in [
+        "https://1fichier.com/?abc123",
+        "http://abc123.1fichier.com/",
+        "https://desfichiers.com/?abc123",
+        "https://alterupload.com/?abc123",
+        "https://cjoint.net/?abc123",
+        "https://dl4free.com/?abc123",
+        "https://megadl.fr/?abc123",
+        "https://mesfichiers.org/?abc123",
+        "https://piecejointe.net/?abc123",
+        "https://pjointe.com/?abc123",
+        "https://tenvoi.com/?abc123",
+        "https://dfichiers.com/?abc123",
+        "https://desfichiers.net/?abc123",
+        "https://www.1fichier.com/?abc123&lg=en",
+        "http://abc123.desfichiers.com",
+    ] {
+        assert match_link(good) == .Matched { link: "https://1fichier.com/?abc123" }
+    }
+
+    for bad in [
+        "https://1fichier.com/tarifs.html",
+        "https://1fichier.com/",
+        "https://1fichier.com",
+        "https://1fichier.com/?",
+        "https://1fichier.com/?lg=en",
+        "https://www.1fichier.com/login.pl",
+        "https://api.1fichier.com/v1/file/info.cgi",
+        "https://abc123.1fichier.com/tarifs.html",
+        "https://1fichier.com/?bad!id",
+        "https://desfichiers.com/tarifs.html",
+        "https://1fichier.com/?${"a".repeat(65)}",
+    ] {
+        assert match_link(bad) == .Invalid
+    }
+
+    for other in [
+        "",
+        "https://example.com/?abc123",
+        "https://1fichier.com.example.com/?abc123",
+        "https://not1fichier.com/?abc123",
+    ] {
+        assert match_link(other) == .Other
+    }
+}
+
+test "lists file and detects offline, premium-only, and password-protected" {
+    let page_ok = "<!DOCTYPE html><html lang=\"en\"><body><table class=\"premium\"><tr><td class=\"titre normal\">Filename :</td><td class=\"normal\"><span style=\"font-weight:bold\">archive &amp; notes.zip</span></td></tr><tr><td class=\"titre normal\">Size :</td><td class=\"normal\"><span style=\"font-size:0.9em;font-style:italic\">1.5 GB</span></td></tr></table><form action=\"https://1fichier.com/?abc123\" method=\"post\"><input type=\"hidden\" name=\"adz\" value=\"12.34\" /></form></body></html>"
+    let page_utf8 = "<!DOCTYPE html><html lang=\"en\"><body><table><tr><td>Filename :</td><td><b>café &amp; résumé.mkv</b></td></tr><tr><td>Size :</td><td><span>512 MB</span></td></tr></table></body></html>"
+    let page_404 = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"notice alc\">The requested file does not exist<br/><span style=\"color:red;font-weight:bold\">It could be deleted by its owner</span>.</div></body></html>"
+    let page_deleted_200 = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"ct_warn\">The requested file has been deleted</div></body></html>"
+    let page_premium = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"ct_warn\">Warning ! Downloading this file is not possible to unregistered users. You need a subscription.</div></body></html>"
+    let page_password = "<!DOCTYPE html><html lang=\"en\"><body><table class=\"premium\"><tr><td class=\"normal\"><span style=\"font-weight:bold\">secret.zip</span></td></tr></table><form action=\"https://1fichier.com/?pw123\" method=\"post\"><input type=\"password\" name=\"pass\" value=\"\" /><input type=\"submit\" value=\"Send\" /></form></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_ok),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_utf8),
+        scripted(404, [hdr("Content-Type", "text/html; charset=utf-8")], page_404),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_deleted_200),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_premium),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_password),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { FakeHttp(state) } {
+        let listing = list("https://1fichier.com/?abc123")?
+        assert listing.name == "archive & notes.zip"
+        assert listing.files.len() == 1
+        assert listing.files[0].id == "abc123"
+        assert listing.files[0].name == "archive & notes.zip"
+        assert listing.files[0].folder == ""
+        assert listing.files[0].size == 1_610_612_736u64
+        assert listing.files[0].source == "abc123"
+
+        let utf8_listing = list("https://1fichier.com/?utf899")?
+        assert utf8_listing.name == "café & résumé.mkv"
+        assert utf8_listing.files[0].id == "utf899"
+        assert utf8_listing.files[0].size == 536_870_912u64
+
+        assert (try list("https://1fichier.com/?missing404")).err() is .Some(.Broken { .. })
+        assert (try list("https://1fichier.com/?deleted200")).err() is .Some(.Broken { .. })
+        assert (try list("https://1fichier.com/?prem123")).err() is .Some(.Broken { .. })
+        assert (try list("https://1fichier.com/?pw123")).err() is .Some(.Broken { .. })
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 6
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://1fichier.com/?abc123"
+    assert downloader.sites.header(reqs[0].headers, "cookie") == .Some("LG=en")
+}
+
+test "fetches via form POST with resume disabled" {
+    let page_form = "<!DOCTYPE html><html lang=\"en\"><body><form action=\"https://1fichier.com/?abc123\" method=\"post\"><input type=\"hidden\" name=\"adz\" value=\"42.99\" /><input type=\"hidden\" name=\"save\" value=\"1\" /><input type=\"checkbox\" name=\"dl_no_ssl\" value=\"on\" /><input type=\"submit\" value=\"Access to download\" /></form></body></html>"
+    let page_link = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"alc\"><a href=\"https://dl.example.com/c98765\" class=\"ok btn-general btn-orange\">Start your download</a></div></body></html>"
+    let page_link_alt = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"alc\"><a href=\"https://dl.example.com/c11111\" class=\"ok btn-general btn-orange\">Click here to download the file</a></div></body></html>"
+    let page_form_alt = "<!DOCTYPE html><html lang=\"en\"><body><form method=\"post\" action=\"/?def456\"><input type=\"hidden\" name=\"adz\" value=\"7.5\" /></form></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_form),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_link),
+        scripted(200, [
+            hdr("Content-Length", "11"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "hello world"),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_form_alt),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_link_alt),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        // Pre-populate a partial file to confirm resume is disabled (truncated, no Range header).
+        std.sys.write_text("/part", "stale_partial_bytes")?
+        let got = fetch("abc123", "/part", { _ => true })?
+        assert got == 11u64
+        assert std.sys.Fs.read_text("/part")? == "hello world"
+
+        let got2 = fetch("def456", "/alt", { _ => true })?
+        assert got2 == 4u64
+        assert std.sys.Fs.read_text("/alt")? == "data"
+    }
+
+    let reqs = FakeHttpState.recorded(state)
+    assert reqs.len() == 6
+
+    // First fetch: GET page -> POST form -> GET final download URL without Range.
+    assert reqs[0].method == .Get
+    assert reqs[0].url == "https://1fichier.com/?abc123"
+    assert downloader.sites.header(reqs[0].headers, "cookie") == .Some("LG=en")
+
+    assert reqs[1].method == .Post
+    assert reqs[1].url == "https://1fichier.com/?abc123"
+    assert downloader.sites.header(reqs[1].headers, "cookie") == .Some("LG=en")
+    assert reqs[1].content_type == .Some("application/x-www-form-urlencoded")
+    let body = reqs[1].body ?? { assert false; return }
+    assert body.contains("adz=42.99")
+    assert body.contains("dl_no_ssl=on")
+    assert !body.contains("save=")
+
+    assert reqs[2].method == .Get
+    assert reqs[2].url == "https://dl.example.com/c98765"
+    assert downloader.sites.header(reqs[2].headers, "range") is .None
+
+    // Second fetch: relative form action resolved against page URL.
+    assert reqs[4].method == .Post
+    assert reqs[4].url == "https://1fichier.com/?def456"
+    let body2 = reqs[4].body ?? { assert false; return }
+    assert body2.contains("adz=7.5")
+    assert body2.contains("dl_no_ssl=on")
+    assert reqs[5].url == "https://dl.example.com/c11111"
+}
+
+test "parses cooldown timers into Wait" {
+    let page_wait_5 = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"ct_warn\">You must wait 5 minutes between downloads.</div></body></html>"
+    let page_wait_12 = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"ct_warn\">You must wait at least 12 minutes between each downloads.</div></body></html>"
+    let page_one_file = "<!DOCTYPE html><html lang=\"en\"><body><div class=\"ct_warn\"><span style=\"color:red\">Warning !</span><br/>Without subscription, you can only download one file at a time...</div></body></html>"
+    let page_form = "<!DOCTYPE html><html lang=\"en\"><body><form action=\"https://1fichier.com/?abc123\" method=\"post\"><input type=\"hidden\" name=\"adz\" value=\"1.0\" /></form></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_wait_5),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_wait_12),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_form),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_one_file),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.MemFs, FakeHttp(state) } {
+        let e1 = (try fetch("abc123", "/w1", { _ => true })).err()
+        assert e1 is .Some(.Wait { seconds, .. }) && seconds >= 300u64
+
+        let e2 = (try fetch("abc123", "/w2", { _ => true })).err()
+        assert e2 is .Some(.Wait { seconds, .. }) && seconds >= 720u64
+
+        let e3 = (try fetch("abc123", "/w3", { _ => true })).err()
+        assert e3 is .Some(.Wait { seconds, .. }) && seconds == 300u64
+    }
+}
+
+test "Sites.Live includes 1fichier in serial_sites()" {
+    let page_ok = "<!DOCTYPE html><html lang=\"en\"><body><table class=\"premium\"><tr><td class=\"titre normal\">Filename :</td><td class=\"normal\"><span style=\"font-weight:bold\">demo.bin</span></td></tr><tr><td class=\"titre normal\">Size :</td><td class=\"normal\"><span style=\"font-size:0.9em\">4 B</span></td></tr></table><form action=\"https://1fichier.com/?abc123\" method=\"post\"><input type=\"hidden\" name=\"adz\" value=\"9.9\" /></form></body></html>"
+    let page_link = "<!DOCTYPE html><html lang=\"en\"><body><a href=\"https://dl.example.com/c123\" class=\"ok btn-general btn-orange\">Start your download</a></body></html>"
+
+    let state = FakeHttpState.new([
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_ok),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_ok),
+        scripted(200, [hdr("Content-Type", "text/html; charset=utf-8")], page_link),
+        scripted(200, [
+            hdr("Content-Length", "4"),
+            hdr("Content-Type", "application/octet-stream"),
+        ], "data"),
+    ])
+    defer FakeHttpState.close(move state)
+
+    provide { std.sys.Host } {
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed,
+            http.tls.Live, http.DnsLookup, downloader.services.Progress.InMemory,
+            DummyMegaApi, FakeHttp(state), downloader.gdrive.Config.Static(.None), downloader.services.Sites.Live,
+        } {
+            let serial = downloader.services.Sites.serial_sites()
+            let has_onefichier = for s in serial {
+                if s == "1fichier" { break true }
+            } else { false }
+            assert has_onefichier
+
+            assert downloader.services.Sites.clean("https://1fichier.com/tarifs.html") is .None
+            let cleaned = downloader.services.Sites.clean("https://desfichiers.com/?abc123") ?? { assert false; return }
+            assert cleaned == "https://1fichier.com/?abc123"
+            assert downloader.services.Sites.site(cleaned) == "1fichier"
+            assert downloader.services.Sites.is_named_host(cleaned)
+            assert !downloader.services.Sites.is_container(cleaned)
+
+            let listed = downloader.services.Sites.list(cleaned)?
+            assert listed.name == "demo.bin"
+            assert listed.files.len() == 1
+            assert listed.files[0].id == "abc123"
+
+            downloader.services.Progress.start(1)
+            let bytes = downloader.services.Sites.fetch("1fichier", listed.files[0].source, "/out.bin", 1)?
+            downloader.services.Progress.end(1)
+            assert bytes == 4u64
+            assert std.sys.Fs.read_text("/out.bin")? == "data"
+        }
+    }
+}

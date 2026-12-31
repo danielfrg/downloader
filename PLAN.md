@@ -10,7 +10,7 @@
    pausing, changing how many at once, an order, a speed limit.
 6. [x] Choosing files before anything is downloaded, and a UI in the spirit of qBittorrent.
 7. [x] Giving links a name, which is their folder, and Click'n'Load.
-8. [ ] More sites, and plain HTTP links.
+8. [x] More sites, and plain HTTP links.
 
 ## Only downloading what is new
 
@@ -34,18 +34,36 @@ How the others do it:
 ## Sites
 
 Like in both of them, a site has two parts: one that turns a link into files (a folder has many), and one
-that downloads a file.
+that downloads a file. Common HTTP transport, SSRF checks, redirect following, probing, and resumable
+downloads live in `server/internal/sites/`.
 
-What Mega needs, from how pyLoad does it (`MegaCoNz.py`, `MegaCoNzFolder.py`):
+Supported sources:
 
-- `POST https://g.api.mega.co.nz/cs`, with `a: "f"` to list a folder and `a: "g"` for a file's address
-- The key is in the link, after the `#`. Names and files are encrypted with AES: ECB for the keys in a
-  folder, CBC for names and the checksum, CTR for the contents.
-- Folders in folders, a limit on how much can be downloaded for free, and sometimes a proof of work
+- **Mega** (`internal/mega/`): files and folders. `POST https://g.api.mega.co.nz/cs`, with `a: "f"` to list
+  a folder and `a: "g"` for a file's address. The key is in the link, after the `#`. Names and files are
+  encrypted with AES: ECB for the keys in a folder, CBC for names and the checksum, CTR for the contents.
+  Handles nested folders, free download limits, and reports proof-of-work challenges.
+- **Pixeldrain** (`internal/pixeldrain/`): files and lists.
+- **Gofile** (`internal/gofile/`): folders.
+- **Archive.org** (`internal/archive/`): items and individual files.
+- **Dropbox** (`internal/dropbox/`): files and folder `.zip` downloads.
+- **FuckingFast** (`internal/fuckingfast/`): files.
+- **MediaFire** (`internal/mediafire/`): files and folders.
+- **1fichier** (`internal/onefichier/`): files, downloaded one at a time with site-wide cooldown propagation.
+- **Google Drive** (`internal/gdrive/`): public files and folders. Uses Drive API v3 when
+  `DOWNLOADER_GDRIVE_API_KEY` is set, and falls back to public download/folder endpoints otherwise.
+- **Filecrypt** (`internal/filecrypt/`): container links opened in the browser; accepts links to supported
+  named hosts and skips unsupported mirrors.
+- **Plain HTTP** (`internal/http/`): fallback for direct `http(s)://` file URLs. Rejects HTML pages unless
+  `Content-Disposition: attachment` is sent, and blocks loopback, unspecified, and link-local addresses
+  while allowing private LAN URLs.
 
 ## Known limits
 
 - A file has another handle in a folder than in a link to only that file, so adding both downloads it twice.
 - Mega's proof of work isn't supported: it says so and tries again later.
+- Gofile rotates `X-Website-Token` daily via obfuscated frontend JS (`/js/wt.obf.js`), so anonymous Gofile
+  listings may fail with `401`/`error-notPremium` unless Gofile stops requiring rotating tokens or an
+  optional token/account config is added later.
 - Blood's own TLS is unaudited. It is used on purpose. Mega's contents have their own encryption and
   checksum, which are checked as well.

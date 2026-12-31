@@ -1,0 +1,154 @@
+/// MediaFire (https://www.mediafire.com).
+namespace downloader.mediafire
+
+const BASE: str = "https://www.mediafire.com"
+const API: str = "https://www.mediafire.com/api/1.5"
+const MAX_KEY: u64 = 64
+
+/// A link to a file or folder on MediaFire.
+@derive(Eq, Show)
+struct Link {
+    key: str,
+    is_folder: bool,
+}
+
+fn Link.url(link: Link) -> str {
+    let kind = if link.is_folder { "folder" } else { "file" }
+    "$BASE/$kind/${link.key}"
+}
+
+/// Strips a MediaFire host prefix (with optional scheme), returning the remainder after `/` (or
+/// starting at `?` when no `/` precedes the query), an empty string when the host is present
+/// without a valid path/query, or `.None` for other hosts.
+fn strip_mediafire_host(text: str) -> Option<str> {
+    let rest = text.trim()
+    let lower = std.text.ascii_lower_str(rest)
+    let off = 0u64
+    if lower.starts_with("https://") { off = 8 }
+    else if lower.starts_with("http://") { off = 7 }
+    let after_prefix: view str = lower[off..lower.len()]
+    for host in ["www.mediafire.com", "m.mediafire.com", "app.mediafire.com", "mediafire.com"] {
+        if after_prefix.starts_with(host) {
+            let after_host = off + host.len()
+            if after_host == rest.len() { return .Some("") }
+            let next = rest.byte(after_host)
+            if next == '/' { return .Some(rest[after_host + 1..rest.len()].clone()) }
+            if next == '?' { return .Some(rest[after_host..rest.len()].clone()) }
+            if next == '#' || next == ':' { return .Some("") }
+        }
+    }
+    .None
+}
+
+fn parse_path(raw: str) -> Option<Link> {
+    if raw.is_empty() { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return .None }
+    }
+
+    let without_frag = if (try raw.find("#")) is .Ok(hash) {
+        raw[0..hash].clone()
+    } else {
+        raw.clone()
+    }
+    let path_part = without_frag.clone()
+    let query_part = ""
+    if (try without_frag.find("?")) is .Ok(q) {
+        path_part = without_frag[0..q].clone()
+        query_part = without_frag[q + 1..without_frag.len()].clone()
+    }
+
+    while path_part.ends_with("/") {
+        path_part = path_part[0..path_part.len() - 1].clone()
+    }
+
+    if path_part.is_empty() {
+        return parse_query_link(query_part, true)
+    }
+
+    let parts = path_part.split("/")
+    let head = std.text.ascii_lower_str(parts[0])
+    if head == "file" || head == "file_premium" || head == "download" {
+        if parts.len() >= 2 && is_key(parts[1]) {
+            return .Some(Link { key: parts[1].clone(), is_folder: false })
+        }
+        return .None
+    }
+    if head == "view" {
+        if parts.len() >= 2 && is_key(parts[1]) {
+            return .Some(Link { key: parts[1].clone(), is_folder: false })
+        }
+        if parts.len() == 1 && !query_part.is_empty() {
+            return parse_query_link(query_part, false)
+        }
+        return .None
+    }
+    if head == "download.php" {
+        if parts.len() == 1 && !query_part.is_empty() {
+            return parse_query_link(query_part, false)
+        }
+        return .None
+    }
+    if head == "folder" {
+        if parts.len() >= 2 && is_key(parts[1]) {
+            return .Some(Link { key: parts[1].clone(), is_folder: true })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_query_link(query: str, allow_folder: bool) -> Option<Link> {
+    if query.is_empty() { return .None }
+    let first_bare: Option<str> = .None
+    let saw_param = false
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        if (try pair.find("=")) is .Ok(eq) {
+            saw_param = true
+            let name = std.text.ascii_lower_str(pair[0..eq].clone())
+            let val = pair[eq + 1..pair.len()].clone()
+            if allow_folder && name == "sharekey" {
+                return if is_key(val) { .Some(Link { key: val, is_folder: true }) } else { .None }
+            }
+            if name == "quickkey" || name == "quick_key" {
+                return if is_key(val) { .Some(Link { key: val, is_folder: false }) } else { .None }
+            }
+        } else if !saw_param && first_bare is .None {
+            first_bare = .Some(pair.clone())
+        }
+    }
+    if first_bare is .Some(key) && is_key(key) {
+        return .Some(Link { key, is_folder: false })
+    }
+    .None
+}
+
+fn Link.parse(text: str) -> Option<Link> {
+    let raw = strip_mediafire_host(text) ?? return .None
+    parse_path(raw)
+}
+
+fn is_key(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_KEY { return false }
+    for c in text.chars() {
+        let good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-'
+        if !good { return false }
+    }
+    true
+}
+
+/// Classifies `text` as a valid MediaFire file or folder link (`.Matched`), a malformed link on a
+/// MediaFire host (`.Invalid`), or a link belonging to another site (`.Other`).
+pub fn match_link(text: str) -> downloader.sites.LinkMatch {
+    let raw = strip_mediafire_host(text) ?? return .Other
+    let link = parse_path(raw) ?? return .Invalid
+    .Matched { link: link.url() }
+}
+
+/// A link the way we write it, so the same thing always has the same link. `.None` when it isn't one.
+pub fn clean(text: str) -> Option<str> {
+    if match_link(text) is .Matched { link } { .Some(link.clone()) } else { .None }
+}

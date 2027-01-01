@@ -1,6 +1,15 @@
 /// How errors of the app are answered.
 namespace downloader.handlers
 
+const FAVICON_HEAD: str = r#"<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect x='18' y='5' width='12' height='18' rx='3' fill='%231d38bf'/%3E%3Cpath fill='%231d38bf' stroke='%231d38bf' stroke-width='3' stroke-linejoin='round' d='M10 20h28L24 34z'/%3E%3Crect x='7' y='38' width='34' height='6' rx='3' fill='%231d38bf'/%3E%3C/svg%3E">"#
+
+pub fn page_options(title: str) -> vial.web.DocumentOptions {
+    vial.web.DocumentOptions {
+        title: title.clone(),
+        head_html: "$FAVICON_HEAD\n${vial.web.color_scheme_head_script()}",
+    }
+}
+
 /// The answer to a request that failed, with what is wrong: `{"title": ..., "status": 404, "detail": ...}`.
 pub fn answered(error: downloader.downloads.Error) -> http.Answered {
     let status = match error {

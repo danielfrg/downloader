@@ -1,9 +1,7 @@
 <script lang="ts">
-  import { router } from "@inertiajs/svelte";
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import Plus from "@lucide/svelte/icons/plus";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
-  import Settings from "@lucide/svelte/icons/settings";
   import Trash from "@lucide/svelte/icons/trash-2";
   import { onMount } from "svelte";
   import { Button } from "@ui-sdk/svelte/button";
@@ -12,7 +10,7 @@
   import Layout from "../../components/Layout.svelte";
   import LinkDialog from "../../components/LinkDialog.svelte";
   import PackageTable from "../../components/PackageTable.svelte";
-  import { ThemeToggle } from "../../design-system/custom/theme-toggle";
+  import { SlidingIndicator } from "../../design-system/custom/sliding-indicator";
   import { checkPackage, giveLinks, refresh, removePackage } from "../../lib/api";
   import { containerId, handedOver, type HandedOver } from "../../lib/clicknload";
   import { bytes } from "../../lib/format";
@@ -65,8 +63,6 @@
     if (!sent) return;
     await attempt(sent.then((links) => (handed = links)));
     if (!handed) return;
-    // Only for a container that waits for them. Any page can open this one with links, so for the rest someone
-    // is asked first.
     const { container, links, name } = handed;
     const waiting = container && packages.find((p) => p.state === "opening" && containerId(p.link) === containerId(container));
     if (!waiting) {
@@ -93,7 +89,6 @@
     if (!actionError) checking = id;
   }
 
-  // The site answered: there is something to choose, or not.
   $effect(() => {
     const pkg = packages.find((p) => p.id === checking);
     if (checking === null || pkg?.state === "listing") return;
@@ -102,7 +97,6 @@
     else if (pkg?.state === "ready") notice = `Nothing new in ${pkg.folder || pkg.name}.`;
   });
 
-  // Something can also be added from elsewhere, so it looks now and then when there is nothing to do.
   $effect(() => {
     const timer = setInterval(
       () => {
@@ -115,164 +109,116 @@
   });
 </script>
 
-<Layout>
-  <div class="app">
-    <header>
-      <h1>downloader</h1>
-      <div class="tools">
-        <Button data-variant="solid" data-size="sm" onclick={add}><Plus size={16} aria-hidden="true" /> Add links</Button>
-        <Button
-          data-variant="ghost"
-          data-size="sm"
-          disabled={!selected || selected.pkg.files.length === 0}
-          onclick={() => selected && choose(selected.pkg.id)}
-        >
-          <ListChecks size={16} aria-hidden="true" /> <span>Choose files</span>
-        </Button>
-        <Button
-          data-variant="ghost"
-          data-size="sm"
-          disabled={!selected}
-          onclick={() => selected && check(selected.pkg.id)}
-        >
-          <RefreshCw size={16} aria-hidden="true" /> <span>{selected?.status === "failed" ? "Look again" : "Check for new"}</span>
-        </Button>
-        <Button
-          data-variant="ghost"
-          data-size="sm"
-          disabled={!selected}
-          title="Downloaded files are kept"
-          onclick={() => selected && attempt(removePackage(selected.pkg.id))}
-        >
-          <Trash size={16} aria-hidden="true" /> <span>Remove</span>
-        </Button>
-      </div>
-      <Input class="search" type="search" aria-label="Filter by name" placeholder="Filter…" bind:value={search} />
-      <Button
-        data-variant="ghost"
-        data-size="sm"
-        type="button"
-        title="Settings & Logs"
-        aria-label="Settings & Logs"
-        onclick={() => router.visit("/settings")}
-      >
-        <Settings size={16} aria-hidden="true" />
-      </Button>
-      <ThemeToggle />
-    </header>
+<svelte:head><title>Downloader</title></svelte:head>
 
-    <nav aria-label="Status">
-      <button data-slot="filter" type="button" aria-pressed={filter === "all"} onclick={() => (filter = "all")}>
-        <span>All</span><span class="count">{all.length}</span>
+<Layout flush>
+  {#snippet sidebar()}
+    <nav class="ds-nav" aria-label="Status">
+      <SlidingIndicator axis="y" variant="pill" key={filter} />
+      <button class="ds-nav-item" type="button" aria-pressed={filter === "all"} onclick={() => (filter = "all")}>
+        <span class="dot"></span>
+        <span class="ds-nav-label">All</span>
+        <span class="ds-nav-count">{all.length}</span>
       </button>
       {#each STATUSES as { status, label, tone } (status)}
         <button
-          data-slot="filter"
+          class="ds-nav-item"
           type="button"
           data-tone={tone}
           aria-pressed={filter === status}
           onclick={() => (filter = status)}
         >
-          <span>{label}</span><span class="count">{countOf(status)}</span>
+          <span class="dot"></span>
+          <span class="ds-nav-label">{label}</span>
+          <span class="ds-nav-count">{countOf(status)}</span>
         </button>
       {/each}
     </nav>
+  {/snippet}
 
-    <main>
-      {#if error || actionError}<p class="error" role="alert">{error || actionError}</p>{/if}
-      {#if notice}<p class="notice" role="status">{notice}</p>{/if}
-      <div class="list">
-        {#if rows.length > 0}
-          <PackageTable {rows} selected={selectedId} onselect={(id) => (selectedId = id)} onopen={choose} />
-        {:else}
-          <p class="empty">
-            {all.length === 0
-              ? "Nothing here yet. Add a link to a supported site, a Filecrypt container, or a direct HTTP file."
-              : "Nothing matches."}
-          </p>
+  {#snippet actions()}
+    <div class="tools">
+      <Button data-variant="solid" data-size="sm" onclick={add}>
+        <Plus size={15} aria-hidden="true" />
+        <span>Add links</span>
+      </Button>
+      {#if selected}
+        <Button
+          data-variant="ghost"
+          data-size="sm"
+          disabled={selected.pkg.files.length === 0}
+          onclick={() => selected && choose(selected.pkg.id)}
+        >
+          <ListChecks size={15} aria-hidden="true" />
+          <span class="tool-label">Choose files</span>
+        </Button>
+        <Button
+          data-variant="ghost"
+          data-size="sm"
+          onclick={() => selected && check(selected.pkg.id)}
+        >
+          <RefreshCw size={15} aria-hidden="true" />
+          <span class="tool-label">{selected.status === "failed" ? "Look again" : "Check for new"}</span>
+        </Button>
+        <Button
+          data-variant="ghost"
+          data-size="sm"
+          title="Downloaded files are kept"
+          onclick={() => selected && attempt(removePackage(selected.pkg.id))}
+        >
+          <Trash size={15} aria-hidden="true" />
+          <span class="tool-label">Remove</span>
+        </Button>
+      {/if}
+    </div>
+    <Input class="search" type="search" aria-label="Filter by name" placeholder="Filter…" bind:value={search} />
+  {/snippet}
+
+  {#if error || actionError}<p class="banner error" role="alert">{error || actionError}</p>{/if}
+  {#if notice}<p class="banner notice" role="status">{notice}</p>{/if}
+
+  <div class="list">
+    {#if rows.length > 0}
+      <PackageTable {rows} selected={selectedId} onselect={(id) => (selectedId = id)} onopen={choose} />
+    {:else}
+      <div class="empty">
+        <p>
+          {all.length === 0
+            ? "Nothing here yet. Add a link to a supported site, a Filecrypt container, or a direct HTTP file."
+            : "Nothing matches this filter."}
+        </p>
+        {#if all.length === 0}
+          <Button data-variant="solid" data-size="sm" onclick={add}>
+            <Plus size={15} aria-hidden="true" />
+            <span>Add links</span>
+          </Button>
         {/if}
       </div>
-      {#if selected}
-        <div class="details">
-          <FilePanel row={selected} {now} onerror={(message) => (actionError = message)} />
-        </div>
-      {/if}
-    </main>
-
-    <footer>
-      <span>{status.name} {status.version}</span>
-      <span>{running.length} downloading, {waiting} waiting</span>
-      <span>↓ {bytes(speed)}/s</span>
-    </footer>
+    {/if}
   </div>
+
+  {#if selected}
+    <div class="details">
+      <FilePanel row={selected} {now} onerror={(message) => (actionError = message)} />
+    </div>
+  {/if}
+
+  {#snippet footer()}
+    <span class="foot-ver">{status.name} {status.version}</span>
+    <span class="foot-stat">{running.length} downloading · {waiting} waiting</span>
+    <span class="foot-speed">↓ {bytes(speed)}/s</span>
+  {/snippet}
+
   <LinkDialog bind:open={isDialogOpen} bind:ids={toChoose} {packages} {handed} />
 </Layout>
 
 <style>
-  .app {
-    display: grid;
-    grid-template: "header header" auto "nav main" minmax(0, 1fr) "footer footer" auto / 200px minmax(0, 1fr);
-    height: 100dvh;
-    background: var(--surface-1);
-  }
-
-  header {
-    display: flex;
-    grid-area: header;
-    align-items: center;
-    gap: var(--space-4);
-    padding: var(--space-2) var(--space-3);
-    border-bottom: 1px solid var(--line-faint);
-  }
-
-  h1 {
-    width: calc(200px - var(--space-3) - var(--space-4));
-    font-size: var(--text-lg);
-    font-weight: 600;
-  }
-
-  .tools {
-    display: flex;
-    flex: 1;
-    gap: var(--space-1);
-  }
-
-  header :global(.search) {
-    width: 200px;
-    height: var(--size-sm);
-  }
-
-  nav {
-    display: flex;
-    grid-area: nav;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--space-2);
-    overflow-y: auto;
-    border-inline-end: 1px solid var(--line-faint);
-  }
-
-  [data-slot="filter"] {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: 6px var(--space-2);
-    border: 0;
-    border-radius: var(--radius-row);
-    background: none;
-    color: inherit;
-    font: inherit;
-    font-size: var(--text-sm);
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  [data-slot="filter"]::before {
-    content: "";
-    width: 8px;
-    height: 8px;
+  .dot {
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
     border-radius: var(--radius-full);
-    background: var(--dot, var(--ink));
+    background: var(--dot, var(--accent));
   }
 
   [data-tone="neutral"] {
@@ -291,35 +237,28 @@
     --dot: var(--danger);
   }
 
-  [data-slot="filter"]:hover {
-    background: var(--tint);
-  }
-
-  [data-slot="filter"][aria-pressed="true"] {
-    background: var(--fill);
-    color: var(--on-fill);
-  }
-
-  [data-slot="filter"]:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 1px;
-  }
-
-  [data-slot="filter"][aria-pressed="true"]::before {
-    background: currentColor;
-  }
-
-  .count {
-    margin-inline-start: auto;
-    font-variant-numeric: tabular-nums;
-    opacity: 0.7;
-  }
-
-  main {
+  .tools {
     display: flex;
-    grid-area: main;
-    flex-direction: column;
-    min-width: 0;
+    align-items: center;
+    gap: var(--space-1);
+    margin-inline-end: auto;
+  }
+
+  :global(.search) {
+    width: 190px;
+    height: var(--size-sm);
+  }
+
+  .banner {
+    padding: var(--space-2) var(--space-4);
+    border-bottom: 1px solid var(--line-faint);
+    background: var(--tint);
+    font-size: var(--text-sm);
+  }
+
+  .banner.error {
+    background: var(--danger-tint);
+    color: var(--danger);
   }
 
   .list,
@@ -327,66 +266,39 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--muted) 35%, transparent) transparent;
   }
 
   .details {
     border-top: 1px solid var(--line);
-  }
-
-  .error,
-  .notice {
-    padding: var(--space-2) var(--space-3);
-    background: var(--tint);
-    font-size: var(--text-sm);
-  }
-
-  .error {
-    background: var(--danger-tint);
-    color: var(--danger);
+    background: var(--surface-2);
   }
 
   .empty {
-    padding: var(--space-8);
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-3);
+    min-height: 260px;
+    padding: var(--space-8) var(--space-4);
     color: var(--muted);
+    font-size: var(--text-sm);
     text-align: center;
   }
 
-  footer {
-    display: flex;
-    grid-area: footer;
-    gap: var(--space-6);
-    padding: 6px var(--space-3);
-    border-top: 1px solid var(--line-faint);
-    color: var(--muted);
-    font-size: var(--text-xs);
-    font-variant-numeric: tabular-nums;
+  .empty p {
+    max-width: 38ch;
   }
 
-  footer span:first-child {
+  .foot-ver {
     margin-inline-end: auto;
   }
 
-  @media (max-width: 800px) {
-    .app {
-      grid-template: "header" auto "nav" auto "main" minmax(0, 1fr) "footer" auto / minmax(0, 1fr);
-    }
-
-    header {
-      flex-wrap: wrap;
-      gap: var(--space-2);
-    }
-
-    h1 {
-      flex: 1;
-      width: auto;
-    }
-
-    .tools {
-      flex-basis: 100%;
-      order: 1;
-    }
-
-    .tools span {
+  @media (max-width: 820px) {
+    .tool-label {
       position: absolute;
       width: 1px;
       height: 1px;
@@ -394,15 +306,12 @@
       clip-path: inset(50%);
     }
 
-    header :global(.search) {
+    :global(.search) {
       width: 120px;
     }
 
-    nav {
-      flex-direction: row;
-      overflow-x: auto;
-      border-inline-end: 0;
-      border-bottom: 1px solid var(--line-faint);
+    .foot-ver {
+      display: none;
     }
   }
 </style>

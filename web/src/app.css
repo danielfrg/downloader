@@ -7,6 +7,15 @@
   box-sizing: border-box;
 }
 
+:root {
+  --sidebar-width: 216px;
+}
+
+html,
+body {
+  height: 100%;
+}
+
 body {
   margin: 0;
   background: var(--paper);

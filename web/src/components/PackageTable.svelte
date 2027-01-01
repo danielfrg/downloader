@@ -78,7 +78,7 @@
     position: sticky;
     top: 0;
     z-index: 1;
-    background: var(--surface-1);
+    background: var(--panel);
     box-shadow: inset 0 -1px var(--line-faint);
   }
 

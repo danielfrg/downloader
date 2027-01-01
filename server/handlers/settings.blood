@@ -9,9 +9,6 @@ struct Show {
 /// The settings and logs page.
 pub fn show(req: http.Request) -> http.Response
     needs { downloader.services.Status, vial.web.Assets } {
-    let opts = vial.web.DocumentOptions {
-        title: "Settings · downloader",
-        head_html: vial.web.color_scheme_head_script(),
-    }
+    let opts = downloader.handlers.page_options("Downloader")
     vial.web.inertia_render(req, "Settings/Index", Show { status: downloader.services.Status.current() }, opts)
 }

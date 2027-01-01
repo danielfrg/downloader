@@ -4,6 +4,7 @@
 /server/downloader
 
 .DS_Store
+/icon/out/
 
 # Web
 node_modules/

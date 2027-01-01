@@ -76,7 +76,7 @@ test "the home page is given the status and the packages" {
         let html = http.call(.Get, "/")
         assert html.status == 200
         let .Text(doc) = html.body else { assert false; return }
-        assert doc.contains("<title>downloader</title>")
+        assert doc.contains("<title>Downloader</title>")
         assert doc.contains("color-scheme")
     }
 }

@@ -17,6 +17,6 @@ pub fn index(req: http.Request) -> http.Response
         error = downloader.handlers.message(e)
         []
     } }
-    let opts = vial.web.DocumentOptions { title: "downloader", head_html: vial.web.color_scheme_head_script() }
+    let opts = downloader.handlers.page_options("Downloader")
     vial.web.inertia_render(req, "Downloads/Index", Index { status: downloader.services.Status.current(), packages, error }, opts)
 }
